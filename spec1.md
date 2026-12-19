@@ -1,6 +1,8 @@
 # postgres, build 1: the first add-on
 
-Status: ready to build, 2026-12-19. Nothing here exists yet.
+Status: built, 2026-12-19. Cuts are in [`CUT1.md`](CUT1.md).
+
+> **Changed while building.** `create-role-a` and `-b` became `create-roles`, one transaction for all nine roles. All three passwords of a generation are set in one call, `set-passwords <n>`. Each password is a child `Secret` named `<database>-<role>-<n>`: odd numbers belong to login `_a`, even ones to `_b`. A rotation adds the next three and drops the old three once nobody holds them. What is done is noted in comments on the database and the roles, in the same transaction as the change where PostgreSQL allows it, so the server itself says how far a killed engine came. The owner's logins act as `<database>_owner`, or tables would belong to a login that the next rotation locks.
 
 An engine for the base resource [`Postgres`](https://github.com/kermanich/design/blob/main/base-resources/postgres.md), with the classes `dev` and `external`. Its second purpose is to test the add-on interface: **if this engine needs anything that [`sdk/spec1.md`](https://github.com/kermanich/sdk/blob/main/spec1.md) does not offer, the interface is wrong and is changed for everyone.**
 
@@ -75,7 +77,7 @@ Delivers `host`, `port`, `database`, `username`, `password`, `uri` and the CA ce
 | CloudNativePG, the clone named in [`postgres.md`](https://github.com/kermanich/design/blob/main/base-resources/postgres.md) section 11 | managed roles and how it compares them with the catalogue | two login roles per access role, so that a rotation has no gap |
 | PostgreSQL manual on [`CREATE DATABASE`](https://www.postgresql.org/docs/18/sql-createdatabase.html) and [`ALTER DEFAULT PRIVILEGES`](https://www.postgresql.org/docs/18/sql-alterdefaultprivileges.html) | – | – |
 
-**Read before coding:** the role comparison in CloudNativePG, and add file and commit here.
+| CloudNativePG `3658afdc`, `internal/management/controller/roles/roles.go` (`evaluateNextRoleActions`) and `postgres.go` (`List`, `Update`, `GetLastTransactionID`) | a comparison without side effects that names the action for each role; only SCRAM verifiers are sent; `DROP ROLE IF EXISTS` | it remembers `pg_authid.xmin` and the version of the Kubernetes Secret in its own status. We note the secret version in the role's comment, so nothing has to be remembered. It ignores roles that it does not know by name. We refuse a role that has our name but not our mark. It sets one password in place, which breaks clients until they reload |
 
 ## 9. Tests
 

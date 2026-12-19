@@ -1,0 +1,32 @@
+[package]
+name = "kermanich-engine-postgres"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "kermanich_engine_postgres"
+
+[dependencies]
+# The sdk is checked out next to this repository.
+kermanich-model = { path = "../sdk/crates/model" }
+kermanich-proto = { path = "../sdk/crates/proto" }
+kermanich-types = { path = "../sdk/crates/types" }
+postgres-protocol = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "signal"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+kermanich-conform = { path = "../sdk/crates/conform" }
+tokio = { version = "1", features = ["full"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# SCRAM hashes 4096 times per login, which is slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
