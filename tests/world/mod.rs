@@ -68,8 +68,8 @@ pub async fn start(extra: &[&str]) -> Backend {
     // The same settings as in our own `Service`, plus the full log.
     args.extend(["-c", "shared_buffers=32MB", "-c", "max_connections=100", "-c", "log_statement=all"]);
     docker(&args);
-    // Short, because socket paths have at most 104 characters.
-    let dir = PathBuf::from(format!("/tmp/{container}"));
+    // Set TMPDIR to a short path: a socket path has at most 104 characters.
+    let dir = std::env::temp_dir().join(&container);
     std::fs::create_dir_all(&dir).unwrap();
     let port = docker(&["port", &container, "5432/tcp"]).rsplit_once(':').unwrap().1.parse().unwrap();
     let b = Backend { container, port, dir, admin, strict: false, book: Arc::default() };
