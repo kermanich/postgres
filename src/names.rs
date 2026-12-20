@@ -53,13 +53,15 @@ pub fn host(s: &Subject) -> String {
     format!("{}.{}.internal", parts.join("."), s.installation)
 }
 
-fn password(name: String, access: Vec<Value>, shared: bool) -> Child {
+fn password(name: String, access: Vec<Value>, shared: bool, keep_for: Option<String>) -> Child {
     let keys = Value::map([("password", Value::map([("password", Value::Int(32))]))]);
-    let spec = Value::map([
+    let mut spec = vec![
         ("source", Value::map([("generate", Value::map([("keys", keys)]))])),
         ("access", Value::List(access)),
         ("onLoss", Value::text("reissue")),
-    ]);
+    ];
+    spec.extend(keep_for.map(|k| ("keepFor", k.into())));
+    let spec = Value::map(spec);
     Child { kind: "Secret".into(), name, spec, shared }
 }
 /// Disk, server and administrator password, shared by all databases of the namespace.
@@ -122,16 +124,16 @@ pub fn server_children(o: &Object) -> Vec<Child> {
     vec![
         Child {
             kind: "Volume".into(),
-            name: data,
+            name: data.clone(),
             spec: Value::map([("size", Value::text("10Gi"))]),
             shared: true,
         },
-        password(admin, vec![reader], true),
+        password(admin, vec![reader], true, Some(format!("Volume/{data}"))),
         Child { kind: "Service".into(), name, spec: service, shared: true },
     ]
 }
 pub fn login_children(o: &Object, generation: i64) -> Vec<Child> {
-    ACCESS.iter().map(|a| password(secret(o, a, generation), vec![], false)).collect()
+    ACCESS.iter().map(|a| password(secret(o, a, generation), vec![], false, None)).collect()
 }
 
 pub fn child<'a>(s: &'a Subject, kind: &str, name: &str) -> Option<&'a Object> {
@@ -236,5 +238,16 @@ mod tests {
         assert_eq!(marked(&mark("laptop", &a, ""), "laptop", &b), None);
         assert_eq!(marked(&mark("laptop2", &a, ""), "laptop", &a), None);
         assert_eq!(marked("", "laptop", &a), None);
+    }
+
+    /// The disk cannot be used without it, and the disk waits for a person and then in the trash.
+    #[test]
+    fn the_administrators_password_stays_as_long_as_the_disk() {
+        let o = postgres("orders");
+        let all = server_children(&o);
+        let disk = all.iter().find(|c| c.kind == "Volume").unwrap();
+        let admin = all.iter().find(|c| c.kind == "Secret").unwrap();
+        let kept = admin.spec.get("keepFor").and_then(Value::as_text);
+        assert_eq!(kept, Some(format!("Volume/{}", disk.name).as_str()));
     }
 }
