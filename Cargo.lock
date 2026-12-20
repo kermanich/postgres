@@ -553,6 +553,9 @@ dependencies = [
  "kermanich-file",
  "kermanich-model",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
 ]
 
 [[package]]

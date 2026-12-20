@@ -23,9 +23,11 @@ impl Engine for Postgres {
                 classes: vec!["dev".into(), "external".into()],
                 longest_call_seconds: decide::LONGEST_CALL,
                 listing_delay_seconds: 0,
+                maturity: None,
             }],
             child_kinds: ["Volume", "Service", "Secret"].map(String::from).into(),
             needs_network: true,
+            in_cloud: false,
         }
     }
     fn check(&self, o: &Object) -> Vec<Fault> {

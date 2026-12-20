@@ -85,7 +85,7 @@ pub fn next(s: &Subject) -> Next {
         ("passwords", Value::Int(m.generation)),
         ("rotating", Value::Bool(m.rotating())),
     ]);
-    Next { step, engine_state: m.value(), status, connection }
+    Next { step, engine_state: m.value(), status, connection, drift: vec![] }
 }
 fn answered(s: &Subject, code: &str, answer: &str) -> bool {
     s.answers.get(code).is_some_and(|a| a == answer)
