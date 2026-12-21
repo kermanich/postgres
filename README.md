@@ -1,8 +1,10 @@
 # kermanich postgres
 
-The add-on for the base resource `Postgres`. Part of [kermanich](https://github.com/kermanich/design/blob/main/IDEA.md), a planned replacement for Kubernetes and Terraform Enterprise.
+The add-on behind `kind: Postgres`: databases, a login of its own for each program that uses one, and passwords that nobody has to see.
 
-**Build 1 is built and tested against PostgreSQL 18 in Docker, not yet together with the real core, node and courier.** The specs say what each 8-hour build produces. Numbers count builds of the whole system, so some are missing here.
+Part of [kermanich](https://github.com/kermanich), one control plane for a cluster and the cloud around it. **Early work: not ready for production.**
+
+It runs PostgreSQL 18 on your own machines, one server for each namespace, without replicas yet. A database that vanished is never quietly made again, empty: it asks a person first. A class for Amazon RDS is designed but not built.
 
 ```
 kermanich-engine-postgres       # no arguments
@@ -16,8 +18,11 @@ kermanich-engine-postgres       # no arguments
 
 `cargo test` needs Docker. It starts containers named `kerm-pg-…` and removes them. The `sdk` repository has to be next to this one.
 
-- [`CUT1.md`](CUT1.md): what build 1 leaves out, and what was awkward in the engine interface
-- [`spec1.md`](spec1.md): build 1
-- [`spec5.md`](spec5.md): build 5
 
-Licence: Apache-2.0.
+## Specs
+
+[`spec1.md`](spec1.md) · [`spec5.md`](spec5.md) · what is left out: [`CUT1.md`](CUT1.md)
+
+## Licence
+
+Apache-2.0, see [`LICENSE`](LICENSE).
