@@ -1,8 +1,8 @@
 //! `kermanich-engine-postgres`: answers the core on a Unix socket.
 use kermanich_engine_postgres::Postgres;
-use kermanich_proto::{Fault, engine, wire};
+use kermanich_proto::{engine, wire};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
-use tokio::net::UnixListener;
+use tokio::{net::UnixListener, sync::mpsc::Receiver};
 
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
@@ -38,15 +38,12 @@ async fn run() -> Result<(), String> {
     let callers = callers(env("KERMANICH_CALLERS"))?;
     let engine = Arc::new(Postgres::new(run.join("courier.sock"), dial));
     eprintln!("kermanich-engine-postgres: listening on {}", socket.display());
-    let serve = wire::serve(listener, move |who, r: engine::Request, _| {
-        let (engine, allowed) = (engine.clone(), callers.contains(&who.uid()));
-        async move {
-            if !allowed {
-                return Err(Fault::new("Forbidden", "this user may not ask the engine"));
-            }
-            engine::answer(&*engine, r).await
-        }
-    });
+    let may = move |uid| callers.contains(&uid);
+    let serve =
+        wire::serve_some(listener, may, wire::MAX_FRAME, move |_, r: engine::Request, _, _: Receiver<()>| {
+            let engine = engine.clone();
+            async move { engine::answer(&*engine, r).await }
+        });
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
     tokio::select! {
