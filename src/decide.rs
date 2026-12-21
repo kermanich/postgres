@@ -25,6 +25,10 @@ struct Memory {
     adopt: bool,
     /// A person agreed to an empty database in place of a vanished one.
     recreate: bool,
+    /// An empty one is being made in place of a lost one.
+    making: bool,
+    /// How often the database was made anew, empty, after it was lost. 1 for the first.
+    made: i64,
     /// Nothing of ours is left outside, and the children were let go. Without them the server
     /// cannot be read any more.
     released: bool,
@@ -40,6 +44,8 @@ impl Memory {
             again: yes("again"),
             adopt: yes("adopt"),
             recreate: yes("recreate"),
+            making: yes("making"),
+            made: int("made").unwrap_or(1),
             released: yes("released"),
         }
     }
@@ -48,6 +54,9 @@ impl Memory {
             ("generation".into(), Value::Int(self.generation)),
             ("finished".into(), Value::Int(self.finished)),
         ]);
+        if self.made > 1 {
+            m.insert("made".into(), Value::Int(self.made));
+        }
         if let Some(t) = self.given_at {
             m.insert("givenAt".into(), Value::Int(t));
         }
@@ -55,6 +64,7 @@ impl Memory {
             ("again", self.again),
             ("adopt", self.adopt),
             ("recreate", self.recreate),
+            ("making", self.making),
             ("released", self.released),
         ];
         for (k, yes) in flags {
@@ -84,6 +94,8 @@ pub fn next(s: &Subject) -> Next {
         ("database", database(&s.object).into()),
         ("passwords", Value::Int(m.generation)),
         ("rotating", Value::Bool(m.rotating())),
+        // Jobs that run once for the data, such as migrations, are due again when this rises.
+        ("dataGeneration", Value::Int(m.made)),
     ]);
     Next { step, engine_state: m.value(), status, connection, drift: vec![] }
 }
@@ -151,6 +163,7 @@ fn wanted(s: &Subject, m: &mut Memory, connection: &mut Option<Connection>) -> S
         (_, Some(Reading::CannotTell { why })) => return wait(10, why.clone()),
         (Some(h), Some(Reading::NotFound)) => {
             if m.recreate && !external(o) {
+                m.making = true;
                 return Step::Call(call("create-database", Effect::Create, Again::Name, s));
             }
             return Step::Ask {
@@ -169,6 +182,10 @@ fn wanted(s: &Subject, m: &mut Memory, connection: &mut Option<Connection>) -> S
         (_, Some(Reading::Found { values, .. })) => values,
     };
     m.recreate = false;
+    if m.making {
+        // The empty one is there now. The answer stays with the object, so this counts only once.
+        (m.making, m.made) = (false, m.made + 1);
+    }
     if !external(o) && values.get("ours").and_then(Value::as_bool) != Some(true) {
         if m.adopt {
             return harmless("mark", s);
