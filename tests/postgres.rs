@@ -571,7 +571,7 @@ async fn extensions_stay_and_unknown_ones_are_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_disk_is_named() {
-    let b = start(&["--tmpfs", "/var/lib/postgresql:size=110m,uid=999,gid=999"]).await;
+    let b = start(&["--tmpfs", "/var/lib/postgresql:size=110m,mode=1777"]).await;
     let engine = b.engine();
     let mut run = Run::new(&engine, &b, new("a"));
     assert_eq!(run.settle().await, End::Settled);
