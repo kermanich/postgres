@@ -11,6 +11,10 @@ pub const GRANTS: i64 = 1;
 /// How long an old login stays when the core does not say who still holds its password.
 const OVERLAP: u64 = 300_000;
 
+/// Stands in each plan and in the status.
+pub const ONE_COPY: &str =
+    "one copy and no backup: if its machine or a disk is lost, the database is lost with it";
+
 /// What the engine remembers through the core. Never a secret.
 struct Memory {
     /// Passwords belong to this generation. Each rotation starts the next one.
@@ -29,6 +33,12 @@ struct Memory {
     making: bool,
     /// How often the database was made anew, empty, after it was lost. 1 for the first.
     made: i64,
+    /// Production: the image of this database. A new release does not change it by itself.
+    image: Option<String>,
+    /// Production: the number that PostgreSQL gave this database at its birth. Another number is another one.
+    system: Option<String>,
+    /// Production: what programs check the server with.
+    ca: Option<String>,
     /// Nothing of ours is left outside, and the children were let go. Without them the server
     /// cannot be read any more.
     released: bool,
@@ -37,6 +47,7 @@ impl Memory {
     fn of(v: &Value) -> Memory {
         let int = |k: &str| v.get(k).and_then(Value::as_int);
         let yes = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+        let text = |k: &str| v.get(k).and_then(Value::as_text).map(str::to_owned);
         Memory {
             generation: int("generation").unwrap_or(1),
             finished: int("finished").unwrap_or(0),
@@ -46,6 +57,9 @@ impl Memory {
             recreate: yes("recreate"),
             making: yes("making"),
             made: int("made").unwrap_or(1),
+            image: text("image"),
+            system: text("system"),
+            ca: text("ca"),
             released: yes("released"),
         }
     }
@@ -59,6 +73,11 @@ impl Memory {
         }
         if let Some(t) = self.given_at {
             m.insert("givenAt".into(), Value::Int(t));
+        }
+        for (k, v) in [("image", &self.image), ("system", &self.system), ("ca", &self.ca)] {
+            if let Some(v) = v {
+                m.insert(k.into(), Value::text(v.clone()));
+            }
         }
         let flags = [
             ("again", self.again),
@@ -79,8 +98,12 @@ impl Memory {
     }
 }
 
-pub fn next(s: &Subject) -> Next {
+/// `image`: that of production, if this engine may make such databases.
+pub fn next(s: &Subject, image: Option<&str>) -> Next {
     let mut m = Memory::of(&s.object.engine_state);
+    if production(&s.object) && m.image.is_none() {
+        m.image = image.map(str::to_owned);
+    }
     if s.operation.as_deref() == Some("rotate") {
         if m.rotating() { m.again = true } else { m.generation += 1 }
     }
@@ -89,7 +112,7 @@ pub fn next(s: &Subject) -> Next {
     let mut connection = None;
     let step =
         if s.object.state == State::Wanted { wanted(s, &mut m, &mut connection) } else { retire(s, &mut m) };
-    let status = Value::map([
+    let mut status = Value::map([
         ("server", Value::text(if external(&s.object) { "external".into() } else { server(&s.object) })),
         ("database", database(&s.object).into()),
         ("passwords", Value::Int(m.generation)),
@@ -97,6 +120,9 @@ pub fn next(s: &Subject) -> Next {
         // Jobs that run once for the data, such as migrations, are due again when this rises.
         ("dataGeneration", Value::Int(m.made)),
     ]);
+    if let (true, Value::Map(all)) = (production(&s.object), &mut status) {
+        all.insert("warning".into(), Value::text(ONE_COPY));
+    }
     Next { step, engine_state: m.value(), status, connection, drift: vec![] }
 }
 fn answered(s: &Subject, code: &str, answer: &str) -> bool {
@@ -121,8 +147,13 @@ fn wait(seconds: u32, why: impl Into<String>) -> Step {
 }
 
 /// The complete list of children for the generations that are in use.
-fn children(o: &Object, m: &Memory) -> Vec<Child> {
-    let mut all = if external(o) { vec![] } else { server_children(o) };
+fn children(s: &Subject, m: &Memory) -> Vec<Child> {
+    let o = &s.object;
+    let mut all = match &m.image {
+        _ if external(o) => vec![],
+        Some(image) if production(o) => production_children(o, image, &host(s)),
+        _ => server_children(o),
+    };
     if m.rotating() && m.finished > 0 {
         all.extend(login_children(o, m.finished));
     }
@@ -148,11 +179,18 @@ fn wanted(s: &Subject, m: &mut Memory, connection: &mut Option<Connection>) -> S
     let o = &s.object;
     // Users keep their connection whatever happens below.
     if m.finished > 0 {
-        *connection = connect(s, m.finished);
+        *connection = connect(s, m, m.finished);
     }
-    let want = children(o, m);
+    if production(o) && m.image.is_none() {
+        return wait(60, "this engine has no image for the class production");
+    }
+    let want = children(s, m);
     if !have(s, &want) {
         return Step::Children(want);
+    }
+    // The copy itself knows better than its machine why it is not ready.
+    if let (true, Some(_), Some(Reading::CannotTell { why })) = (production(o), &s.handle, &s.reading) {
+        return wait(5, why.clone());
     }
     if let Some(step) = not_ready(s) {
         return step;
@@ -182,6 +220,19 @@ fn wanted(s: &Subject, m: &mut Memory, connection: &mut Option<Connection>) -> S
         (_, Some(Reading::Found { values, .. })) => values,
     };
     m.recreate = false;
+    if production(o) {
+        let is = |k: &str| values.get(k).and_then(Value::as_text).map(str::to_owned);
+        if m.making || m.system.is_none() {
+            m.system = is("server");
+        }
+        if m.system != is("server") {
+            return wait(
+                30,
+                "another database lies on the disk of this one. Nothing is changed until the right disk is back",
+            );
+        }
+        m.ca = is("ca").or(m.ca.take());
+    }
     if m.making {
         // The empty one is there now. The answer stays with the object, so this counts only once.
         (m.making, m.made) = (false, m.made + 1);
@@ -218,7 +269,7 @@ fn wanted(s: &Subject, m: &mut Memory, connection: &mut Option<Connection>) -> S
         c.request = Value::map([("generation", Value::Int(m.generation))]);
         return Step::Call(c);
     }
-    *connection = connect(s, m.generation);
+    *connection = connect(s, m, m.generation);
     for e in extensions(o) {
         if values.get("extensions").and_then(|x| x.as_map()).is_none_or(|x| !x.contains_key(&e)) {
             let mut c = call(format!("extension {e}"), Effect::Change, Again::Harmless, s);
@@ -237,7 +288,7 @@ fn wanted(s: &Subject, m: &mut Memory, connection: &mut Option<Connection>) -> S
             m.generation += 1;
         }
         // Either the old passwords can go, or the next generation starts.
-        let want = children(o, m);
+        let want = children(s, m);
         if !have(s, &want) {
             return Step::Children(want);
         }
@@ -312,8 +363,20 @@ pub fn secret_mark(v: &kermanich_proto::secrets::VersionRef) -> String {
     format!("{}.{}", v.secret, v.version)
 }
 
+/// The definition names the same ones under `gives`.
+fn keys(host: &str, port: i64, db: String, user: String, password: Value) -> [(&'static str, Value); 6] {
+    let uri = format!("postgresql://{user}@{host}:{port}/{db}");
+    [
+        ("host", host.into()),
+        ("port", Value::Int(port)),
+        ("database", db.into()),
+        ("username", user.into()),
+        ("password", password),
+        ("uri", uri.into()),
+    ]
+}
 /// What programs get. The password is a reference, so `uri` has to be without it.
-fn connect(s: &Subject, generation: i64) -> Option<Connection> {
+fn connect(s: &Subject, m: &Memory, generation: i64) -> Option<Connection> {
     let o = &s.object;
     let (host, port) = if external(o) {
         let host = o.spec.get("external.host").and_then(Value::as_text)?;
@@ -325,16 +388,136 @@ fn connect(s: &Subject, generation: i64) -> Option<Connection> {
     for a in ACCESS {
         let v = child(s, "Secret", &secret(o, a, generation)).and_then(version_of)?;
         let (user, db) = (login(o, a, generation), database(o));
-        let uri = format!("postgresql://{user}@{host}:{port}/{db}");
-        let keys = [
-            ("host", Value::text(host.clone())),
-            ("port", Value::Int(port)),
-            ("database", db.into()),
-            ("username", user.into()),
-            ("password", Value::Secret { secret: v.secret, version: v.version, key: "password".into() }),
-            ("uri", uri.into()),
-        ];
-        roles.insert(a.to_owned(), keys.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+        let password = Value::Secret { secret: v.secret, version: v.version, key: "password".into() };
+        let keys = keys(&host, port, db, user, password);
+        let mut keys: BTreeMap<String, Value> = keys.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        if production(o) {
+            // Without it programs could not tell the server from a stranger, so nothing is given out.
+            keys.insert("ca".into(), Value::text(m.ca.clone()?));
+        }
+        roles.insert(a.to_owned(), keys);
     }
     Some(Connection { roles, default_role: "app".into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kermanich_model::{Condition, Id, Origin};
+
+    const IMAGE: &str = "example.com/postgres@sha256:00";
+    fn object(kind: &str, name: &str, spec: Value) -> Object {
+        Object {
+            id: Id::fresh(),
+            kind: kind.into(),
+            definition: String::new(),
+            namespace: Id::from_parts(1, 1),
+            name: name.into(),
+            owner: None,
+            origin: Origin::default(),
+            spec,
+            spec_version: 1,
+            status: Value::map([("version", Value::Int(1))]),
+            engine_state: Value::Null,
+            state: State::Wanted,
+            conditions: vec![],
+            revision: 1,
+            created: 0,
+        }
+    }
+    fn with_ready(mut o: Object, answer: Answer) -> Object {
+        o.set_condition(Condition {
+            name: "Ready".into(),
+            answer,
+            reason: "Test".into(),
+            text: "its check is bad".into(),
+            fix: String::new(),
+            since: 0,
+        });
+        o
+    }
+    /// A production database whose children are as wanted.
+    fn subject(reading: Option<Reading>, ready: Answer) -> Subject {
+        let spec = Value::map([("class", Value::text("production")), ("version", "18".into())]);
+        let mut s = Subject {
+            object: object("Postgres", "orders", spec),
+            installation: "laptop".into(),
+            namespace_path: "/shop".into(),
+            handle: reading.as_ref().map(|_| "orders".into()),
+            reading,
+            children: vec![],
+            used: BTreeMap::new(),
+            done: vec![],
+            answers: BTreeMap::new(),
+            operation: None,
+            now: 0,
+            cloud: None,
+            machine: None,
+        };
+        let Step::Children(all) = next(&s, Some(IMAGE)).step else { panic!("no children") };
+        s.children = all
+            .into_iter()
+            .map(|c| {
+                let answer = if c.kind == "StatefulService" { ready } else { Answer::Yes };
+                with_ready(object(&c.kind, &c.name, c.spec), answer)
+            })
+            .collect();
+        s
+    }
+    fn found(system: &str) -> Option<Reading> {
+        let values = [("ours", true.into()), ("server", Value::text(system)), ("ca", "PEM".into())];
+        Some(Reading::Found { handle: "orders".into(), values: Value::map(values) })
+    }
+    /// Lets the engine remember what `next` gave back.
+    fn turn(s: &mut Subject) -> Next {
+        let n = next(s, Some(IMAGE));
+        s.object.engine_state = n.engine_state.clone();
+        n
+    }
+
+    #[test]
+    fn production_waits_without_an_image_and_keeps_its_own() {
+        let mut s = subject(None, Answer::Yes);
+        s.children.clear();
+        assert!(matches!(next(&s, None).step, Step::Wait { .. }));
+        turn(&mut s);
+        // A new release brings another image. The database keeps the one it has.
+        let n = next(&s, Some("example.com/postgres@sha256:11"));
+        assert_eq!(n.engine_state.get("image").and_then(Value::as_text), Some(IMAGE));
+        assert_eq!(n.status.get("warning").and_then(Value::as_text), Some(ONE_COPY));
+    }
+    #[test]
+    fn the_copy_says_itself_why_it_is_not_ready() {
+        let why = "the copy is unclear: the disk for its log is empty";
+        let s = subject(Some(Reading::CannotTell { why: why.into() }), Answer::No);
+        assert!(matches!(next(&s, Some(IMAGE)).step, Step::Wait { why: w, .. } if w == why));
+    }
+    /// Empty disks where a database was: a person decides, and only then a new one is made.
+    #[test]
+    fn empty_disks_are_a_question() {
+        let mut s = subject(found("1"), Answer::Yes);
+        turn(&mut s);
+        s.reading = Some(Reading::NotFound);
+        assert!(matches!(turn(&mut s).step, Step::Ask { code, .. } if code == "Missing"));
+        s.answers.insert("Missing".into(), "recreate".into());
+        assert!(matches!(turn(&mut s).step, Step::Call(c) if c.step == "create-database"));
+        // The new one has another number, and that is right this once.
+        s.reading = found("2");
+        assert!(matches!(turn(&mut s).step, Step::Call(c) if c.step == "create-roles"));
+        assert_eq!(s.object.engine_state.get("system").and_then(Value::as_text), Some("2"));
+    }
+    #[test]
+    fn another_database_on_the_disk_is_not_touched() {
+        let mut s = subject(found("1"), Answer::Yes);
+        assert!(matches!(turn(&mut s).step, Step::Call(_)));
+        s.reading = found("2");
+        assert!(matches!(turn(&mut s).step, Step::Wait { why, .. } if why.contains("another database")));
+        assert_eq!(s.object.engine_state.get("system").and_then(Value::as_text), Some("1"));
+    }
+    #[test]
+    fn the_definition_names_every_key() {
+        let mut is = keys("h", 1, "d".into(), "u".into(), Value::Null).map(|k| k.0).to_vec();
+        is.push("ca");
+        assert_eq!(kermanich_types::get("Postgres").unwrap().gives, is);
+    }
 }

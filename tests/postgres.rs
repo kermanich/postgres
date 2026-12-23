@@ -60,6 +60,49 @@ fn no_password_in(b: &Backend, text: &str) {
     }
 }
 
+/// The files that `kermanich init --starter database` writes give it exactly this.
+#[tokio::test(flavor = "multi_thread")]
+async fn hello_counts_its_visits_in_a_database() {
+    use kermanich_engine_postgres::hello::{Database, Hello, serve};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let b = start(&[]).await;
+    let engine = b.engine();
+    let mut run = Run::new(&engine, &b, new("shop-db"));
+    assert_eq!(run.settle().await, End::Settled);
+    let c = connection(&run);
+    // It makes a table, and only the owner may do that.
+    let role = &c.roles["owner"];
+    let text = |k: &str| role[k].as_text().unwrap().to_owned();
+    let uri =
+        format!("postgres://{}@127.0.0.1:{}/{}?sslmode=disable", text("username"), b.port, text("database"));
+    let password = b.reveal(&role["password"]);
+    let mut all = vec![];
+    for copy in ["one", "two"] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        all.push(l.local_addr().unwrap());
+        let h = Hello {
+            text: "Hello".into(),
+            name: "shop".into(),
+            copy: copy.into(),
+            version: "0.2.0".into(),
+            database: Some(Database::new(&uri, Some(&password), None).unwrap()),
+            data: None,
+        };
+        tokio::spawn(serve(l, Arc::new(h), std::future::pending()));
+    }
+    for (copy, want) in [
+        (0, "visit 1 of this copy, 1 of"),
+        (0, "visit 2 of this copy, 2 of"),
+        (1, "visit 1 of this copy, 3 of"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(all[copy]).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut a = String::new();
+        s.read_to_string(&mut a).await.unwrap();
+        assert!(a.starts_with("HTTP/1.1 200") && a.contains(want) && !a.contains(&password), "{a}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rights_of_the_roles() {
     let b = start(&[]).await;

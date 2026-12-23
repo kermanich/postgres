@@ -36,7 +36,13 @@ async fn run() -> Result<(), String> {
     std::fs::set_permissions(&socket, open).map_err(|e| format!("{}: {e}", socket.display()))?;
 
     let callers = callers(env("KERMANICH_CALLERS"))?;
-    let engine = Arc::new(Postgres::new(run.join("courier.sock"), dial));
+    let mut engine = Postgres::new(run.join("courier.sock"), dial);
+    // Only for tests: opens the class production with this image. (planned: `images.json` of the release)
+    engine.image = env("KERMANICH_POSTGRES_TEST_IMAGE");
+    if engine.image.as_ref().is_some_and(|i| !i.contains("@sha256:")) {
+        return Err("KERMANICH_POSTGRES_TEST_IMAGE does not name an image by its digest".into());
+    }
+    let engine = Arc::new(engine);
     eprintln!("kermanich-engine-postgres: listening on {}", socket.display());
     let may = move |uid| callers.contains(&uid);
     let serve =

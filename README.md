@@ -14,6 +14,7 @@ kermanich-engine-postgres       # no arguments
 |---|---|---|
 | `KERMANICH_RUN` | `/run/kermanich` | listens on `engines/postgres.sock`, asks the courier on `courier.sock` in it |
 | `KERMANICH_CALLERS` | the user `kermanich` and the engine's own user | user IDs that may call, separated by commas |
+| `KERMANICH_POSTGRES_TEST_IMAGE` | – | only for tests: opens the unfinished `class: production` with this image, named by its digest |
 | `KERMANICH_POSTGRES_DIAL` | – | `host:port` to connect to instead of the service address. For tests and repairs |
 
 `cargo test` needs Docker. It starts containers named `kerm-pg-…` and removes them. The `sdk` repository has to be next to this one.

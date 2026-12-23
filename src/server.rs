@@ -1,5 +1,9 @@
 //! Everything that talks to PostgreSQL. Names are quoted by the server's own `format`.
-use crate::{decide::*, names::*};
+use crate::{
+    agent::{http, keys::Keys},
+    decide::*,
+    names::*,
+};
 use kermanich_model::{Value, value::Map};
 use kermanich_proto::{
     Fault,
@@ -22,6 +26,10 @@ pub struct Postgres {
     pub courier: PathBuf,
     /// Connects here instead of to the address of the service. For tests and repairs.
     pub dial: Option<(String, u16)>,
+    /// The image of the class production. Without it that class is refused.
+    pub image: Option<String>,
+    /// Tests: the copy agent answers here instead of at the address of the copy.
+    pub agent: Option<std::net::SocketAddr>,
     /// Tests: the engine dies in front of the statement with this number. Negative: never.
     pub die_at: Arc<AtomicI64>,
 }
@@ -55,7 +63,7 @@ fn text(e: &tokio_postgres::Error) -> String {
     }
 }
 impl Trouble {
-    fn words(self) -> String {
+    pub(crate) fn words(self) -> String {
         match self {
             Trouble::Before(f) | Trouble::No(f) => f.text,
             Trouble::Failed(e) => text(&e),
@@ -122,7 +130,7 @@ impl Session {
 
 impl Postgres {
     pub fn new(courier: PathBuf, dial: Option<(String, u16)>) -> Postgres {
-        Postgres { courier, dial, die_at: Arc::new(AtomicI64::new(-1)) }
+        Postgres { courier, dial, image: None, agent: None, die_at: Arc::new(AtomicI64::new(-1)) }
     }
 
     async fn values(&self, s: &Subject, what: VersionRef) -> Result<Vec<(String, Hidden)>, Fault> {
@@ -138,20 +146,33 @@ impl Postgres {
         at.map(|i| v.swap_remove(i).1)
             .ok_or_else(|| Fault::new("NoPassword", "the secret has no key `password`"))
     }
-    async fn open(&self, server: &Server, user: &str, password: &Hidden, database: &str) -> Tried<Session> {
+    /// `ca`: the authority of this one database, for `Tls::Own`.
+    async fn open(
+        &self,
+        server: &Server,
+        ca: Option<&str>,
+        user: &str,
+        password: &Hidden,
+        database: &str,
+    ) -> Tried<Session> {
         let mut c = Config::new();
+        if let Some(a) = server.address {
+            // The name is for the certificate; the name service may be away.
+            c.hostaddr(a);
+        }
         let (host, port) = self.dial.clone().unwrap_or((server.host.clone(), server.port));
         c.host(host).port(port).user(user).password(password.reveal()).dbname(database);
         c.application_name("kermanich").connect_timeout(Duration::from_secs(5));
         let limit = "-c statement_timeout=25s -c lock_timeout=15s -c client_min_messages=warning";
         c.options(limit);
         // The default would quietly go on without TLS when the server has none.
-        c.ssl_mode(if server.tls { SslMode::Require } else { SslMode::Disable });
+        let encrypted = server.tls != Tls::Off;
+        c.ssl_mode(if encrypted { SslMode::Require } else { SslMode::Disable });
         let unreachable = |why: String| Trouble::Before(Fault::new("Unreachable", why));
         let opened = async {
-            // `verify` checks the certificate against the roots of this machine.
-            if server.tls {
-                let (client, link) = c.connect(tls()?).await.map_err(|e| unreachable(text(&e)))?;
+            if encrypted {
+                let own = if server.tls == Tls::Own { Some(ca.unwrap_or_default()) } else { None };
+                let (client, link) = c.connect(tls(own)?).await.map_err(|e| unreachable(text(&e)))?;
                 tokio::spawn(link);
                 return Tried::Ok(client);
             }
@@ -172,7 +193,34 @@ impl Postgres {
         let password = take("password").ok_or_else(|| {
             Trouble::Before(Fault::new("NoPassword", "the admin secret has no key `password`"))
         })?;
-        self.open(&server, user.as_deref().unwrap_or("postgres"), &password, database).await
+        let ca = if server.tls == Tls::Own { Some(self.keys(s).await?.1) } else { None };
+        self.open(&server, ca.as_deref(), user.as_deref().unwrap_or("postgres"), &password, database).await
+    }
+    /// Production: the key for orders to the copy, and the authority that programs check it with.
+    async fn keys(&self, s: &Subject) -> Tried<(ring::hmac::Key, String)> {
+        let what = Server::of(s).map_err(Trouble::Before)?.admin;
+        let values = self.values(s, what).await.map_err(Trouble::Before)?;
+        let bad = |e: String| Trouble::Before(Fault::new("NoKey", e));
+        let key = values.iter().find(|(k, _)| k == "agent").map(|(_, v)| v);
+        let key = key.ok_or_else(|| bad("the secret of the server has no key `agent`".into()))?;
+        let keys = Keys::new(key.reveal()).map_err(|e| bad(e.to_string()))?;
+        Ok((keys.orders(), keys.authority_pem().map_err(|e| bad(e.to_string()))?))
+    }
+    /// Gives an order to the copy. The answer is its state.
+    async fn order(&self, s: &Subject, word: &str) -> Tried<Value> {
+        let server = Server::of(s).map_err(Trouble::Before)?;
+        let to = match &self.agent {
+            Some(a) => *a,
+            None => match server.address {
+                Some(a) => (a, AGENT_PORT).into(),
+                None => return Err(Trouble::Before(Fault::new("ServerNotReady", "the copy has no address"))),
+            },
+        };
+        let key = self.keys(s).await?.0;
+        http::ask(to, &key, &Value::map([("order", Value::text(word))])).await.map_err(|t| match t {
+            http::Trouble::Refused(e) => Trouble::Before(Fault::new("Refused", e)),
+            http::Trouble::Unclear(e) => Trouble::Broke(e),
+        })
     }
     /// The database for work that does not need a special one.
     fn lobby(s: &Subject) -> String {
@@ -195,6 +243,21 @@ impl Postgres {
     async fn look(&self, s: &Subject) -> Tried<Option<Map>> {
         let o = &s.object;
         let name = database(o);
+        let mut ca = Value::Null;
+        if production(o) {
+            let state = self.order(s, "state").await?;
+            let word = |k: &str| state.get(k).and_then(Value::as_text).unwrap_or_default().to_owned();
+            match word("phase").as_str() {
+                "running" => {}
+                // The copy has looked at both disks and signed what it saw.
+                "empty" => return Ok(None),
+                p => {
+                    let f = Fault::new("ServerNotReady", format!("the copy is {p}: {}", word("text")));
+                    return Err(Trouble::Before(f));
+                }
+            }
+            ca = self.keys(s).await?.1.into();
+        }
         let admin = self.admin(s, &Self::lobby(s)).await?;
         let sql = "SELECT oid::text, shobj_description(oid, 'pg_database'),
                           (SELECT system_identifier::text FROM pg_control_system())
@@ -235,6 +298,7 @@ impl Postgres {
         Ok(Some(Map::from([
             ("ours".into(), Value::Bool(ours)),
             ("server".into(), Value::text(system)),
+            ("ca".into(), ca),
             ("roles".into(), Value::Map(roles)),
             ("grants".into(), grants.map_or(Value::Null, Value::Int)),
             ("extensions".into(), Value::Map(extensions)),
@@ -247,7 +311,14 @@ impl Postgres {
         let (step, _) = p.call.step.split_once(' ').unwrap_or((&p.call.step, ""));
         let work = async {
             match step {
-                "create-database" => self.create(s, &name).await,
+                "create-database" => {
+                    if production(&s.object)
+                        && let Some(why) = self.make_server(s).await?
+                    {
+                        return Ok(Some(why));
+                    }
+                    self.create(s, &name).await
+                }
                 "mark" => {
                     let admin = self.admin(s, &Self::lobby(s)).await?;
                     let comment = mark(&s.installation, &s.object.id, "");
@@ -267,13 +338,35 @@ impl Postgres {
                 "drop-roles" => self.drop_roles(s, &name).await,
                 x => Err(Trouble::No(Fault::new("UnknownStep", format!("there is no step `{x}`")))),
             }
+            .map(|()| None)
         };
         match tokio::time::timeout(Duration::from_secs(45), work).await {
-            Ok(Ok(())) => {
+            Ok(Ok(Some(why))) => Outcome::Working { why, after_seconds: 2 },
+            Ok(Ok(None)) => {
                 Outcome::Done { handle: (step == "create-database").then_some(name), reading: None }
             }
             Ok(Err(t)) => t.outcome(),
             Err(_) => Outcome::Unclear { why: "the server did not answer in time".into() },
+        }
+    }
+
+    /// Production: an empty copy gets the order to make a new database. This is the only place that gives it,
+    /// and the core comes here only for a new object or after a person has agreed to an empty one.
+    /// Says what it waits for, or `None` when the server runs.
+    async fn make_server(&self, s: &Subject) -> Tried<Option<String>> {
+        let state = self.order(s, "state").await?;
+        let word = |k: &str| state.get(k).and_then(Value::as_text).unwrap_or_default().to_owned();
+        match word("phase").as_str() {
+            "running" => Ok(None),
+            "empty" => {
+                self.order(s, "make").await?;
+                Ok(Some("the copy makes a new database".into()))
+            }
+            p @ ("looking" | "making" | "starting") => Ok(Some(format!("the copy is {p}"))),
+            p => {
+                let f = Fault::new("ServerNotReady", format!("the copy is {p}: {}", word("text")));
+                Err(Trouble::Before(f))
+            }
         }
     }
 
@@ -385,6 +478,7 @@ impl Postgres {
             all.push((login(o, a, generation), v, password));
         }
         let server = Server::of(s).map_err(Trouble::Before)?;
+        let ca = if server.tls == Tls::Own { Some(self.keys(s).await?.1) } else { None };
         let admin = self.admin(s, &Self::lobby(s)).await?;
         self.alone(&admin, s).await?;
         for (role, _, password) in &all {
@@ -392,7 +486,7 @@ impl Postgres {
             admin.run("ALTER ROLE %I LOGIN PASSWORD %L", &[role, &verifier]).await?;
         }
         for (role, v, password) in &all {
-            let test = self.open(&server, role, password, name).await?;
+            let test = self.open(&server, ca.as_deref(), role, password, name).await?;
             test.run("SELECT 1", &[]).await?;
             // Only a login that works is marked, and only a marked one is given out.
             let more = format!("secret {}", secret_mark(v));
@@ -488,10 +582,18 @@ fn no_extension(t: Trouble, name: &str) -> Trouble {
         _ => t,
     }
 }
-fn tls() -> Tried<tokio_postgres_rustls::MakeRustlsConnect> {
+/// Trusts the roots of this machine, or only the one that is given.
+pub(crate) fn tls(own: Option<&str>) -> Tried<tokio_postgres_rustls::MakeRustlsConnect> {
     let mut roots = rustls::RootCertStore::empty();
-    for c in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(c);
+    if let Some(pem) = own {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let bad = |e: String| Trouble::Before(Fault::new("Tls", e));
+        let c = CertificateDer::from_pem_slice(pem.as_bytes()).map_err(|e| bad(e.to_string()))?;
+        roots.add(c).map_err(|e| bad(e.to_string()))?;
+    } else {
+        for c in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(c);
+        }
     }
     // The other provider needs a C build with parts under the OpenSSL licence.
     #[allow(deprecated)]

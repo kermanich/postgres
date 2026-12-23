@@ -1,5 +1,9 @@
-//! The engine for `postgres/Postgres`, classes `dev` and `external`.
+//! The engine for `postgres/Postgres`, classes `dev` and `external`. `production` is in the making: it is
+//! refused unless a setting for tests names its image.
+pub mod agent;
 pub mod decide;
+pub mod hello;
+pub mod image;
 pub mod names;
 pub mod server;
 
@@ -17,15 +21,19 @@ impl Engine for Postgres {
     fn describe(&self) -> Manifest {
         Manifest {
             name: "postgres".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: kermanich_proto::version::NAME.into(),
             types: vec![TypeInfo {
                 kind: "Postgres".into(),
-                classes: vec!["dev".into(), "external".into()],
+                classes: ["dev", "external"]
+                    .into_iter()
+                    .chain(self.image.as_ref().map(|_| "production"))
+                    .map(String::from)
+                    .collect(),
                 longest_call_seconds: decide::LONGEST_CALL,
                 listing_delay_seconds: 0,
                 maturity: None,
             }],
-            child_kinds: ["Volume", "Service", "Secret"].map(String::from).into(),
+            child_kinds: ["Volume", "Service", "StatefulService", "Secret"].map(String::from).into(),
             needs_network: true,
             in_cloud: false,
         }
@@ -44,15 +52,19 @@ impl Engine for Postgres {
             }
             _ => {}
         }
+        if names::production(o) && self.image.is_none() {
+            let f = Fault::new("NotYet", "the class production cannot be used yet");
+            bad.push(f.fix("use `class: dev`, or `class: external` with a server that you run"));
+        }
         let version = o.spec.get("version").and_then(Value::as_text);
         if !names::external(o) && version != Some("18") {
-            let f = Fault::new("NoSuchVersion", format!("class dev has no version {version:?}"));
+            let f = Fault::new("NoSuchVersion", format!("there is no version {version:?}"));
             bad.push(f.fix("use version \"18\""));
         }
         bad
     }
     fn next(&self, s: &Subject) -> Next {
-        decide::next(s)
+        decide::next(s, self.image.as_deref())
     }
     fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
         Box::pin(self.read(s))
@@ -77,7 +89,12 @@ impl Engine for Postgres {
 fn plan(i: &PlanInput) -> Vec<PlanLine> {
     let line = |o: &Object, a: Action| {
         let mut l = PlanLine::new(o.label(), a);
-        l.why = if names::external(o) { "on a server that you run".into() } else { DEV.into() };
+        l.why = match o.spec.get("class").and_then(Value::as_text) {
+            Some("external") => "on a server that you run",
+            Some("production") => decide::ONE_COPY,
+            _ => DEV,
+        }
+        .into();
         l
     };
     match (&i.before, &i.after) {
