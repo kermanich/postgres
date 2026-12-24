@@ -2,7 +2,7 @@
 
 s3.py rights : makes the bucket, its versions and rules, then tries everything that the login must not do.
 s3.py wipe   : removes all objects under pg/ with that login, as a thief would.
-Settings: S3_URL, S3_CA, ROOT_ACCESS_KEY, ROOT_SECRET_KEY, PG_KEY, PG_SECRET, BUCKET.
+Settings: S3_URL, S3_CA, ROOT_ACCESS_KEY, ROOT_SECRET_KEY, PG_KEY, PG_SECRET, READ_KEY, READ_SECRET, BUCKET.
 """
 import base64, datetime, hashlib, hmac, json, os, ssl, sys, urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 URL, BUCKET, REGION = os.environ["S3_URL"], os.environ["BUCKET"], "us-east-1"
 ROOT = (os.environ["ROOT_ACCESS_KEY"], os.environ["ROOT_SECRET_KEY"])
 PG = (os.environ["PG_KEY"], os.environ["PG_SECRET"])
+READ = (os.environ["READ_KEY"], os.environ["READ_SECRET"])
 TLS = ssl.create_default_context(cafile=os.environ["S3_CA"])
 bad = 0
 
@@ -71,12 +72,16 @@ def entries(who, query, tags):
 
 def policy(prefix_rule):
     arn = f"arn:aws:s3:::{BUCKET}"
-    listing = {"Effect": "Allow", "Principal": {"AWS": [PG[0]]}, "Action": ["s3:ListBucket", "s3:ListBucketVersions"], "Resource": arn}
+    listing = {"Effect": "Allow", "Principal": {"AWS": [PG[0], READ[0]]}, "Action": ["s3:ListBucket", "s3:ListBucketVersions"], "Resource": arn}
     if prefix_rule:
         listing["Condition"] = {"StringLike": {"s3:prefix": ["pg/*"]}}
     objects = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
     return json.dumps({"Version": "2012-10-17", "Statement": [
-        listing, {"Effect": "Allow", "Principal": {"AWS": [PG[0]]}, "Action": objects, "Resource": arn + "/pg/*"}]}).encode()
+        listing, {"Effect": "Allow", "Principal": {"AWS": [PG[0]]}, "Action": objects, "Resource": arn + "/pg/*"},
+        {"Effect": "Allow", "Principal": {"AWS": [READ[0]]}, "Action": objects[:2], "Resource": arn + "/pg/*"},
+        # As `kermanich backup-server` allows it: only the reader says that a backup is good.
+        {"Effect": "Allow", "Principal": {"AWS": [READ[0]]}, "Action": ["s3:PutObject"], "Resource": arn + "/good/pg/*"},
+        {"Effect": "Allow", "Principal": {"AWS": [PG[0], READ[0]]}, "Action": ["s3:GetObject"], "Resource": arn + "/server/status"}]}).encode()
 
 
 VERSIONS = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>%s</Status></VersioningConfiguration>'
@@ -89,6 +94,7 @@ def rights():
     ok("(root) makes a bucket", call(ROOT, "PUT"))
     ok("(root) switches versions on", call(ROOT, "PUT", query={"versioning": ""}, body=VERSIONS % b"Enabled"))
     check("(root) and reads it back", b"Enabled" in call(ROOT, "GET", query={"versioning": ""})[2])
+    ok("(root) the mark of a backup server of ours", call(ROOT, "PUT", "server/status", body=b"{}"))
     ok("(root) an object of another database", call(ROOT, "PUT", "other/secret", body=b"theirs"))
     a = call(ROOT, "PUT", query={"policy": ""}, body=policy(True))
     ok("(root) a rule that also limits the listing to a folder", a)
@@ -115,12 +121,20 @@ def rights():
     denied("may not switch versions off", call(PG, "PUT", query={"versioning": ""}, body=VERSIONS % b"Suspended"))
     denied("may not change the rules", call(PG, "PUT", query={"policy": ""}, body=policy(False)))
     denied("nor remove them", call(PG, "DELETE", query={"policy": ""}))
-    denied("may not change the lifecycle", call(PG, "PUT", query={"lifecycle": ""}, body=LIFECYCLE))
+    a = call(PG, "PUT", query={"lifecycle": ""}, body=LIFECYCLE)
+    if a[0] == 501:
+        print("  NOTE  this server knows no lifecycle rules at all, so old versions pile up until somebody removes them")
+    else:
+        denied("may not change the lifecycle", a)
     denied("may not delete the bucket", call(PG, "DELETE"))
     denied("may not read another database", call(PG, "GET", "other/secret"))
     denied("may not write there", call(PG, "PUT", "other/secret", body=b"mine"))
     denied("may not list there", call(PG, "GET", query={"list-type": "2", "prefix": "other/"}))
     denied("may not list everything", call(PG, "GET", query={"list-type": "2"}))
+    ok("the login for restores reads", call(READ, "GET", "pg/x", {"versionId": ids[0]}))
+    denied("it may not write", call(READ, "PUT", "pg/y", body=b"mine"))
+    denied("nor delete", call(READ, "DELETE", "pg/x"))
+    denied("nor read another database", call(READ, "GET", "other/secret"))
     still = {call(PG, "GET", "pg/x", {"versionId": v})[2] for v in ids}
     check("after all that both versions are there", still == {b"one", b"two"}, still)
     a = call(ROOT, "DELETE", "pg/x", {"versionId": ids[0]})

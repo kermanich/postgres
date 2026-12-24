@@ -67,7 +67,7 @@ C
     ;;
 after)
     check "without versions nothing is left to restore" test "$(rest --output=json info | grep -c '"type":"full"')" = 0
-    check "restore from the bucket as it was before the thief and the expiry" restore /tmp/r2 5603 "$(cat /tmp/good)" --repo1-target-time="$(cat /tmp/whole)"
+    check "restore from the bucket as it was before the thief and the expiry" restore /tmp/r2 5603 "$(cat /tmp/good)" --repo=1 --repo-target-time="$(cat /tmp/whole)"
     check "it holds exactly what was there then" rows 5603 1000
     ;;
 esac

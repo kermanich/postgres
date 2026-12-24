@@ -1,0 +1,705 @@
+{
+  "object": {
+    "id": "00000000010000000000000002",
+    "kind": "Postgres",
+    "definition": "",
+    "namespace": "00000000010000000000000001",
+    "name": "orders",
+    "owner": null,
+    "origin": {
+      "target": null,
+      "commit": "",
+      "file": "",
+      "line": 0,
+      "by": ""
+    },
+    "spec": {
+      "Map": {
+        "class": {
+          "Text": "production"
+        },
+        "extensions": {
+          "List": [
+            {
+              "Text": "pg_trgm"
+            }
+          ]
+        },
+        "version": {
+          "Text": "18"
+        }
+      }
+    },
+    "spec_version": 1,
+    "status": {
+      "Map": {
+        "version": {
+          "Int": 1
+        }
+      }
+    },
+    "engine_state": {
+      "Map": {
+        "ca": {
+          "Text": "PEM"
+        },
+        "finished": {
+          "Int": 1
+        },
+        "generation": {
+          "Int": 1
+        },
+        "image": {
+          "Text": "example.com/postgres@sha256:00"
+        },
+        "system": {
+          "Text": "7"
+        }
+      }
+    },
+    "state": "Wanted",
+    "conditions": [
+      {
+        "name": "Ready",
+        "answer": "Yes",
+        "reason": "Test",
+        "text": "",
+        "fix": "",
+        "since": 0
+      }
+    ],
+    "revision": 1,
+    "created": 0
+  },
+  "installation": "laptop",
+  "namespace_path": "/shop",
+  "handle": "orders",
+  "reading": {
+    "Found": {
+      "handle": "orders",
+      "values": {
+        "Map": {
+          "ca": {
+            "Text": "PEM"
+          },
+          "extensions": {
+            "Map": {
+              "pg_trgm": {
+                "Bool": true
+              }
+            }
+          },
+          "grants": {
+            "Int": 1
+          },
+          "ours": {
+            "Bool": true
+          },
+          "roles": {
+            "Map": {
+              "orders_app": {
+                "Map": {
+                  "ours": {
+                    "Bool": true
+                  }
+                }
+              },
+              "orders_app_a": {
+                "Map": {
+                  "login": {
+                    "Bool": false
+                  },
+                  "ours": {
+                    "Bool": true
+                  },
+                  "secret": {
+                    "Text": "0000000001000000000000000d.1"
+                  },
+                  "sessions": {
+                    "Int": 0
+                  }
+                }
+              },
+              "orders_app_b": {
+                "Map": {
+                  "login": {
+                    "Bool": false
+                  },
+                  "ours": {
+                    "Bool": true
+                  },
+                  "sessions": {
+                    "Int": 0
+                  }
+                }
+              },
+              "orders_owner": {
+                "Map": {
+                  "ours": {
+                    "Bool": true
+                  }
+                }
+              },
+              "orders_owner_a": {
+                "Map": {
+                  "login": {
+                    "Bool": false
+                  },
+                  "ours": {
+                    "Bool": true
+                  },
+                  "secret": {
+                    "Text": "0000000001000000000000000f.1"
+                  },
+                  "sessions": {
+                    "Int": 0
+                  }
+                }
+              },
+              "orders_owner_b": {
+                "Map": {
+                  "login": {
+                    "Bool": false
+                  },
+                  "ours": {
+                    "Bool": true
+                  },
+                  "sessions": {
+                    "Int": 0
+                  }
+                }
+              },
+              "orders_reader": {
+                "Map": {
+                  "ours": {
+                    "Bool": true
+                  }
+                }
+              },
+              "orders_reader_a": {
+                "Map": {
+                  "login": {
+                    "Bool": false
+                  },
+                  "ours": {
+                    "Bool": true
+                  },
+                  "secret": {
+                    "Text": "0000000001000000000000000e.1"
+                  },
+                  "sessions": {
+                    "Int": 0
+                  }
+                }
+              },
+              "orders_reader_b": {
+                "Map": {
+                  "login": {
+                    "Bool": false
+                  },
+                  "ours": {
+                    "Bool": true
+                  },
+                  "sessions": {
+                    "Int": 0
+                  }
+                }
+              }
+            }
+          },
+          "server": {
+            "Text": "7"
+          }
+        }
+      }
+    }
+  },
+  "children": [
+    {
+      "id": "0000000001000000000000000b",
+      "kind": "Secret",
+      "definition": "",
+      "namespace": "00000000010000000000000001",
+      "name": "orders-pg-admin",
+      "owner": null,
+      "origin": {
+        "target": null,
+        "commit": "",
+        "file": "",
+        "line": 0,
+        "by": ""
+      },
+      "spec": {
+        "Map": {
+          "access": {
+            "List": [
+              {
+                "Map": {
+                  "to": {
+                    "Text": "StatefulService/orders-pg"
+                  }
+                }
+              }
+            ]
+          },
+          "keepFor": {
+            "Text": "Volume/orders-pg-data-0"
+          },
+          "onLoss": {
+            "Text": "reissue"
+          },
+          "source": {
+            "Map": {
+              "generate": {
+                "Map": {
+                  "keys": {
+                    "Map": {
+                      "agent": {
+                        "Map": {
+                          "base64": {
+                            "Int": 32
+                          }
+                        }
+                      },
+                      "password": {
+                        "Map": {
+                          "password": {
+                            "Int": 32
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "spec_version": 1,
+      "status": {
+        "Map": {
+          "version": {
+            "Int": 1
+          }
+        }
+      },
+      "engine_state": "Null",
+      "state": "Wanted",
+      "conditions": [
+        {
+          "name": "Ready",
+          "answer": "Yes",
+          "reason": "Test",
+          "text": "",
+          "fix": "",
+          "since": 0
+        }
+      ],
+      "revision": 1,
+      "created": 0
+    },
+    {
+      "id": "0000000001000000000000000c",
+      "kind": "StatefulService",
+      "definition": "",
+      "namespace": "00000000010000000000000001",
+      "name": "orders-pg",
+      "owner": null,
+      "origin": {
+        "target": null,
+        "commit": "",
+        "file": "",
+        "line": 0,
+        "by": ""
+      },
+      "spec": {
+        "Map": {
+          "copies": {
+            "Int": 1
+          },
+          "pod": {
+            "Map": {
+              "containers": {
+                "Map": {
+                  "postgres": {
+                    "Map": {
+                      "checks": {
+                        "Map": {
+                          "ready": {
+                            "Map": {
+                              "http": {
+                                "Text": "/ready"
+                              },
+                              "port": {
+                                "Text": "agent"
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "env": {
+                        "Map": {
+                          "KERMANICH_NAMES": {
+                            "Text": "orders-pg.shop.laptop.internal"
+                          }
+                        }
+                      },
+                      "image": {
+                        "Text": "example.com/postgres@sha256:00"
+                      },
+                      "ports": {
+                        "Map": {
+                          "agent": {
+                            "Int": 8099
+                          },
+                          "postgres": {
+                            "Int": 5432
+                          }
+                        }
+                      },
+                      "resources": {
+                        "Map": {
+                          "cpu": {
+                            "Text": "500m"
+                          },
+                          "memory": {
+                            "Text": "1Gi"
+                          }
+                        }
+                      },
+                      "scratch": {
+                        "Map": {
+                          "/run/kermanich-postgres": {
+                            "Map": {
+                              "memory": {
+                                "Bool": true
+                              },
+                              "size": {
+                                "Text": "1Mi"
+                              }
+                            }
+                          },
+                          "/tmp": {
+                            "Map": {
+                              "memory": {
+                                "Bool": true
+                              },
+                              "size": {
+                                "Text": "64Mi"
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "stop": {
+                        "Map": {
+                          "grace": {
+                            "Text": "120s"
+                          },
+                          "signal": {
+                            "Text": "SIGTERM"
+                          }
+                        }
+                      },
+                      "user": {
+                        "Text": "999:999"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "ports": {
+            "List": [
+              {
+                "Map": {
+                  "name": {
+                    "Text": "postgres"
+                  },
+                  "port": {
+                    "Int": 5432
+                  },
+                  "to": {
+                    "Text": "postgres"
+                  }
+                }
+              }
+            ]
+          },
+          "uses": {
+            "List": [
+              {
+                "Map": {
+                  "at": {
+                    "Text": "/secrets/server"
+                  },
+                  "ref": {
+                    "Text": "Secret/orders-pg-admin"
+                  }
+                }
+              }
+            ]
+          },
+          "volumes": {
+            "Map": {
+              "data": {
+                "Map": {
+                  "filesystem": {
+                    "Text": "ext4"
+                  },
+                  "mount": {
+                    "Text": "/data"
+                  },
+                  "size": {
+                    "Text": "10Gi"
+                  }
+                }
+              },
+              "wal": {
+                "Map": {
+                  "filesystem": {
+                    "Text": "ext4"
+                  },
+                  "mount": {
+                    "Text": "/wal"
+                  },
+                  "size": {
+                    "Text": "5Gi"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "spec_version": 1,
+      "status": {
+        "Map": {
+          "version": {
+            "Int": 1
+          }
+        }
+      },
+      "engine_state": "Null",
+      "state": "Wanted",
+      "conditions": [
+        {
+          "name": "Ready",
+          "answer": "Yes",
+          "reason": "Test",
+          "text": "",
+          "fix": "",
+          "since": 0
+        }
+      ],
+      "revision": 1,
+      "created": 0
+    },
+    {
+      "id": "0000000001000000000000000d",
+      "kind": "Secret",
+      "definition": "",
+      "namespace": "00000000010000000000000001",
+      "name": "orders-app-1",
+      "owner": null,
+      "origin": {
+        "target": null,
+        "commit": "",
+        "file": "",
+        "line": 0,
+        "by": ""
+      },
+      "spec": {
+        "Map": {
+          "access": {
+            "List": []
+          },
+          "onLoss": {
+            "Text": "reissue"
+          },
+          "source": {
+            "Map": {
+              "generate": {
+                "Map": {
+                  "keys": {
+                    "Map": {
+                      "password": {
+                        "Map": {
+                          "password": {
+                            "Int": 32
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "spec_version": 1,
+      "status": {
+        "Map": {
+          "version": {
+            "Int": 1
+          }
+        }
+      },
+      "engine_state": "Null",
+      "state": "Wanted",
+      "conditions": [
+        {
+          "name": "Ready",
+          "answer": "Yes",
+          "reason": "Test",
+          "text": "",
+          "fix": "",
+          "since": 0
+        }
+      ],
+      "revision": 1,
+      "created": 0
+    },
+    {
+      "id": "0000000001000000000000000e",
+      "kind": "Secret",
+      "definition": "",
+      "namespace": "00000000010000000000000001",
+      "name": "orders-reader-1",
+      "owner": null,
+      "origin": {
+        "target": null,
+        "commit": "",
+        "file": "",
+        "line": 0,
+        "by": ""
+      },
+      "spec": {
+        "Map": {
+          "access": {
+            "List": []
+          },
+          "onLoss": {
+            "Text": "reissue"
+          },
+          "source": {
+            "Map": {
+              "generate": {
+                "Map": {
+                  "keys": {
+                    "Map": {
+                      "password": {
+                        "Map": {
+                          "password": {
+                            "Int": 32
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "spec_version": 1,
+      "status": {
+        "Map": {
+          "version": {
+            "Int": 1
+          }
+        }
+      },
+      "engine_state": "Null",
+      "state": "Wanted",
+      "conditions": [
+        {
+          "name": "Ready",
+          "answer": "Yes",
+          "reason": "Test",
+          "text": "",
+          "fix": "",
+          "since": 0
+        }
+      ],
+      "revision": 1,
+      "created": 0
+    },
+    {
+      "id": "0000000001000000000000000f",
+      "kind": "Secret",
+      "definition": "",
+      "namespace": "00000000010000000000000001",
+      "name": "orders-owner-1",
+      "owner": null,
+      "origin": {
+        "target": null,
+        "commit": "",
+        "file": "",
+        "line": 0,
+        "by": ""
+      },
+      "spec": {
+        "Map": {
+          "access": {
+            "List": []
+          },
+          "onLoss": {
+            "Text": "reissue"
+          },
+          "source": {
+            "Map": {
+              "generate": {
+                "Map": {
+                  "keys": {
+                    "Map": {
+                      "password": {
+                        "Map": {
+                          "password": {
+                            "Int": 32
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "spec_version": 1,
+      "status": {
+        "Map": {
+          "version": {
+            "Int": 1
+          }
+        }
+      },
+      "engine_state": "Null",
+      "state": "Wanted",
+      "conditions": [
+        {
+          "name": "Ready",
+          "answer": "Yes",
+          "reason": "Test",
+          "text": "",
+          "fix": "",
+          "since": 0
+        }
+      ],
+      "revision": 1,
+      "created": 0
+    }
+  ],
+  "used": {},
+  "done": [],
+  "answers": {},
+  "operation": null,
+  "now": 0,
+  "cloud": null
+}

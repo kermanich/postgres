@@ -33,9 +33,10 @@ impl Engine for Postgres {
                 listing_delay_seconds: 0,
                 maturity: None,
             }],
-            child_kinds: ["Volume", "Service", "StatefulService", "Secret"].map(String::from).into(),
+            child_kinds: ["Volume", "Service", "StatefulService", "Secret", "Job"].map(String::from).into(),
             needs_network: true,
             in_cloud: false,
+            program: kermanich_proto::version::Program::this(),
         }
     }
     fn check(&self, o: &Object) -> Vec<Fault> {
@@ -56,10 +57,31 @@ impl Engine for Postgres {
             let f = Fault::new("NotYet", "the class production cannot be used yet");
             bad.push(f.fix("use `class: dev`, or `class: external` with a server that you run"));
         }
+        if !names::production(o) && o.spec.get("backup").is_some_and(|b| *b != Value::Null) {
+            let f = Fault::new("NoBackup", "only the class production makes backups");
+            bad.push(f.fix("remove `backup`"));
+        }
+        if let Some(from) = names::from(o) {
+            if let Err(why) = &from {
+                bad.push(Fault::new("BadSource", why.clone()));
+            }
+            if !names::production(o) {
+                let f = Fault::new("NoSource", "only the class production can begin with a backup");
+                bad.push(f.fix("remove `from`"));
+            }
+            // The other one lets in our server by its name, and long names get a part that it cannot know.
+            if o.name.len() > 32 {
+                let f = Fault::new("LongName", "with `from` a name has at most 32 characters");
+                bad.push(f.fix("choose a shorter name"));
+            }
+        }
+        if names::moved(o).is_some() && (names::production(o) || names::external(o)) {
+            bad.push(Fault::new("NotMoved", "`movedTo` is only for `class: dev`").fix("remove `movedTo`"));
+        }
         let version = o.spec.get("version").and_then(Value::as_text);
-        if !names::external(o) && version != Some("18") {
+        if !names::external(o) && version != Some(names::MAJOR) {
             let f = Fault::new("NoSuchVersion", format!("there is no version {version:?}"));
-            bad.push(f.fix("use version \"18\""));
+            bad.push(f.fix(format!("use version \"{}\"", names::MAJOR)));
         }
         bad
     }
@@ -91,7 +113,7 @@ fn plan(i: &PlanInput) -> Vec<PlanLine> {
         let mut l = PlanLine::new(o.label(), a);
         l.why = match o.spec.get("class").and_then(Value::as_text) {
             Some("external") => "on a server that you run",
-            Some("production") => decide::ONE_COPY,
+            Some("production") => decide::warning(o),
             _ => DEV,
         }
         .into();
@@ -125,6 +147,33 @@ fn plan(i: &PlanInput) -> Vec<PlanLine> {
                 (l.before, l.after) = (Value::Bool(true), Value::Bool(true));
                 l.why = "stays installed, because dropping it could take tables with it".into();
                 l.certainty = Certainty::Estimated;
+                out.push(l);
+            }
+            if names::moved(&b.object) != names::moved(o) {
+                let mut l = line(o, Action::Change);
+                l.path = "spec.movedTo".into();
+                let text = |o: &Object| o.spec.get("movedTo").cloned().unwrap_or_default();
+                (l.before, l.after) = (text(&b.object), text(o));
+                let copy = names::moved(o).and_then(|to| b.used.get(to)).and_then(|n| n.status.get("copy"));
+                l.why = match names::moved(o) {
+                    None => "opened again. What was written to the other one since then is not in it".into(),
+                    Some(to) => {
+                        let int = |k: &str| copy.and_then(|c| c.get(k)).and_then(Value::as_int);
+                        let (seconds, bytes) = (int("seconds"), int("bytes").unwrap_or_default());
+                        l.downtime_seconds = seconds.and_then(|s| u32::try_from(s).ok()).unwrap_or_default();
+                        l.certainty = Certainty::Estimated;
+                        match seconds {
+                            Some(s) => format!(
+                                "closed for programs. The copy stops writes for about {s} s ({} MiB, as in the \
+                                 rehearsal), and they go on when the programs use {to}",
+                                bytes >> 20
+                            ),
+                            None => "closed for programs. Nobody knows for how long, because there was no \
+                                     rehearsal"
+                                .into(),
+                        }
+                    }
+                };
                 out.push(l);
             }
             if b.object.spec.get("access") != o.spec.get("access") {

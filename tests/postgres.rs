@@ -585,6 +585,47 @@ async fn somebody_elses_database_is_asked_about() {
     assert_eq!(fault.code, "RoleTaken");
 }
 
+/// The disk of a test environment has the database of the object that was captured, with its mark. Here both stand for
+/// the same server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_a_captured_disk_is_taken_over_without_a_question() {
+    let b = start(&[]).await;
+    let engine = b.engine();
+    let mut first = Run::new(&engine, &b, new("orders"));
+    assert_eq!(first.settle().await, End::Settled);
+    // An environment is a namespace of its own, and everything in it has the same names.
+    let elsewhere = || Object { namespace: new("namespace").id, ..new("orders") };
+    let owner = login(&b, &connection(&first), "owner").await.unwrap();
+    owner.batch_execute("CREATE TABLE t AS SELECT 7 AS x").await.unwrap();
+    drop(owner);
+    // Of another capture, or of none: a person is asked.
+    for from in [None, Some(new("other").id)] {
+        let mut stranger = Run::new(&engine, &b, elsewhere());
+        stranger.copied_from = from;
+        assert_eq!(stranger.settle().await, End::Asked("NotOurs".into()));
+    }
+    let mut copy = Run::new(&engine, &b, elsewhere());
+    copy.copied_from = Some(first.object.id.clone());
+    assert_ne!(copy.object.id, first.object.id);
+    // Its secrets have no values of their own, and the courier refuses every other one.
+    b.capture(&first.object.namespace, &copy.object.namespace);
+    let given = b.all_passwords().len();
+    assert_eq!(copy.settle().await, End::Settled);
+    works(&b, &copy).await;
+    assert_eq!(b.all_passwords().len(), given, "no new password");
+    let reader = login(&b, &connection(&copy), "reader").await.unwrap();
+    assert_eq!(reader.query_one("SELECT x FROM t", &[]).await.unwrap().get::<_, i32>(0), 7);
+    assert!(copy.calls.iter().all(|c| c.loss == Loss::Nothing && c.effect != Effect::Delete));
+    // From now on everything has its mark, so nobody needs to know the capture any more.
+    copy.copied_from = None;
+    assert_eq!(copy.settle().await, End::Settled);
+    let sql =
+        "SELECT count(*) FROM pg_roles r WHERE shobj_description(r.oid, 'pg_authid') LIKE '%' || $1 || '%'";
+    let id = first.object.id.to_string();
+    let left: i64 = b.admin("postgres").await.query_one(sql, &[&id]).await.unwrap().get(0);
+    assert_eq!(left, 0, "roles with the mark of the captured one");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn extensions_stay_and_unknown_ones_are_refused() {
     let b = start(&[]).await;

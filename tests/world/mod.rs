@@ -31,11 +31,13 @@ pub fn docker(args: &[&str]) -> String {
 
 #[derive(Default)]
 pub struct Book {
-    /// Children by kind and name, with the parents that named them.
-    children: BTreeMap<(String, String), (Object, BTreeSet<Id>)>,
+    /// Children by namespace, kind and name, with the parents that named them.
+    children: BTreeMap<(Id, String, String), (Object, BTreeSet<Id>)>,
     values: BTreeMap<VersionRef, Vec<(String, Hidden)>>,
     /// Which object may use which secret.
     uses: BTreeSet<(Id, VersionRef)>,
+    /// In a test environment: which value a secret of this namespace and name gives.
+    held: BTreeMap<(Id, String), VersionRef>,
     /// Every password that was ever given out.
     pub given: Vec<String>,
 }
@@ -127,8 +129,10 @@ impl Backend {
     pub fn reveal(&self, v: &Value) -> String {
         let Value::Secret { secret, version, key } = v else { panic!("not a reference: {v:?}") };
         let book = self.book.lock().unwrap();
-        let (_, values) =
-            book.values.iter().find(|(r, _)| r.secret == *secret && r.version == *version).unwrap();
+        // As the core does it: the object says which value it gives. One that is gone had its own.
+        let of = book.children.values().map(|(o, _)| o).find(|o| o.id == *secret);
+        let own = || book.values.keys().find(|r| r.secret == *secret && r.version == *version).cloned();
+        let values = &book.values[&of.and_then(names::version_of).or_else(own).unwrap()];
         let hidden = &values.iter().find(|(k, _)| k == key).unwrap().1;
         String::from_utf8(hidden.reveal().to_vec()).unwrap()
     }
@@ -144,6 +148,14 @@ impl Backend {
         let values = vec![("username".into(), hidden("postgres")), ("password".into(), hidden(&self.admin))];
         book.values.insert(what, values);
         o
+    }
+    /// The secrets that `to` will have give the values of those in `from`, as in an environment made from a capture.
+    pub fn capture(&self, from: &Id, to: &Id) {
+        let mut book = self.book.lock().unwrap();
+        let of = book.children.iter().filter(|(k, _)| k.0 == *from && k.1 == "Secret");
+        let all: Vec<_> =
+            of.map(|(k, (o, _))| ((to.clone(), k.2.clone()), names::version_of(o).unwrap())).collect();
+        book.held.extend(all);
     }
     pub fn logs(&self) -> String {
         docker(&["logs", &self.container])
@@ -191,7 +203,21 @@ impl World for Backend {
             if !self.strict {
                 return vec![];
             }
-            let logs = self.logs();
+            // The log comes with a delay. Without this a statement of one call would count for the next one.
+            let mark = format!("mark-{}", Id::fresh());
+            let mut logs = String::new();
+            if let Ok(c) = self.connect("postgres", &self.admin, "postgres").await {
+                c.batch_execute(&format!("DO $$ BEGIN RAISE LOG '{mark}'; END $$")).await.unwrap();
+                for _ in 0..100 {
+                    logs = self.logs();
+                    if logs.contains(&format!("LOG:  {mark}")) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            } else {
+                logs = self.logs();
+            }
             let all = logs.lines().filter_map(|l| l.split_once("statement: DROP ").map(|x| x.1.to_owned()));
             all.map(|what| Destroyed { data: what.starts_with("DATABASE"), what }).collect()
         })
@@ -207,7 +233,7 @@ impl World for Backend {
         Box::pin(async move {
             let mut book = self.book.lock().unwrap();
             let book = &mut *book;
-            let key = |c: &Child| (c.kind.clone(), c.name.clone());
+            let key = |c: &Child| (parent.namespace.clone(), c.kind.clone(), c.name.clone());
             let wanted: Vec<_> = list.iter().map(key).collect();
             for (k, (_, parents)) in book.children.iter_mut() {
                 if !wanted.contains(k) {
@@ -219,6 +245,10 @@ impl World for Backend {
             for c in list {
                 let (o, parents) = book.children.entry(key(c)).or_insert_with(|| {
                     let mut o = ready(object(&c.kind, &c.name, &c.spec).unwrap());
+                    let held = book.held.get(&(parent.namespace.clone(), c.name.clone()));
+                    if let Some(v) = held.filter(|_| c.kind == "Secret") {
+                        v.hold(&mut o);
+                    }
                     o.owner = (!c.shared).then(|| parent.id.clone());
                     (o, BTreeSet::new())
                 });

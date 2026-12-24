@@ -39,7 +39,30 @@ pub const PROMISE: [(&str, &str); 9] = [
 fn mib(bytes: u64) -> String {
     format!("{}MB", (bytes / MIB).max(1))
 }
-pub fn arguments(room: Room, f: &Files) -> Vec<String> {
+/// What happens with each finished piece of the log.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Archive {
+    /// There is no place for backups: it is thrown away, and the state says that there is no backup.
+    Nowhere,
+    /// The settings of the place are wrong: it is kept until somebody mends them.
+    Hold,
+    /// The settings of pgBackRest.
+    Send(std::path::PathBuf),
+}
+impl Archive {
+    fn command(&self) -> String {
+        match self {
+            Archive::Nowhere => "true".into(),
+            Archive::Hold => "false".into(),
+            Archive::Send(c) => format!(
+                "pgbackrest --config={} --stanza={} archive-push \"%p\"",
+                c.display(),
+                super::backup::STANZA
+            ),
+        }
+    }
+}
+pub fn arguments(room: Room, f: &Files, archive: &Archive) -> Vec<String> {
     let memory = room.memory.max(256 * MIB);
     let text = |p: &Path| p.display().to_string();
     let mut all: Vec<(&str, String)> = PROMISE.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
@@ -65,9 +88,9 @@ pub fn arguments(room: Room, f: &Files) -> Vec<String> {
         ("max_wal_size", mib((room.wal / 5 * 2).clamp(64 * MIB, 16384 * MIB))),
         ("min_wal_size", mib((room.wal / 20).clamp(32 * MIB, 2048 * MIB))),
         ("checkpoint_timeout", "15min".into()),
-        // There is no place for backups yet, and without a command the log would pile up until the disk is
-        // full. The agent says in its state that there is no backup. (planned: step 2)
-        ("archive_command", "true".into()),
+        ("archive_command", archive.command()),
+        // The most that is lost with the machine. Without a place for it this would only write for nothing.
+        ("archive_timeout", if *archive == Archive::Nowhere { "0" } else { "60s" }.into()),
         ("idle_in_transaction_session_timeout", "5min".into()),
         // Notices a caller whose machine is gone.
         ("tcp_keepalives_idle", "60".into()),
@@ -117,7 +140,11 @@ mod tests {
     use super::*;
     fn of(memory: u64, wal: u64) -> Vec<String> {
         let p = Path::new("/x");
-        arguments(Room { memory, wal }, &Files { hba: p, socket: p, cert: p, key: p, ca: p })
+        arguments(
+            Room { memory, wal },
+            &Files { hba: p, socket: p, cert: p, key: p, ca: p },
+            &Archive::Nowhere,
+        )
     }
     #[test]
     fn every_setting_stands_once_and_fits() {

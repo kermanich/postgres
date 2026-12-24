@@ -3,7 +3,8 @@
 # Usage: run.sh <folder with kermanich-postgres-agent and ledger for Linux>
 #   ROUNDS=200    power cuts with all protections on. No confirmed row may be missing.
 #   CONTROL=8     the same with fsync off. The checker must find a loss, or the whole test counts as failed.
-#   SEED=1 repeats the same moments. KEEP=1 leaves the VMs. PODMAN="sudo podman" if the image is there.
+#   SEED=1 repeats the same moments. KEEP=1 leaves the VMs. After a loss it stops at once and leaves them too.
+#   PODMAN="sudo podman" if the image is there.
 #
 # Two VMs are cloned from the stopped `kerm-base` (Debian 13): one with PostgreSQL, one with the checker. The
 # published image must be on this host already; nothing is downloaded. Only VMs named kerm-pgcut-* are touched.
@@ -55,6 +56,7 @@ TO="host=$IP port=5432 user=postgres password=$PASSWORD dbname=postgres sslmode=
 
 echo "== start and stop"
 check "both disks are empty: it waits for an order" until_ok 60 is empty phase
+[ $failed = 0 ] || { echo "the agent does not run, so nothing else is tried:"; db 'systemctl status pg --no-pager | tail -5; journalctl -u pg --no-pager | tail -15'; exit 1; }
 sleep 5; check "and starts no server by itself" no_server
 db 'pg-agent order make' > /dev/null
 check "after the order there is a database" until_ok 120 is running phase
@@ -98,9 +100,16 @@ cuts() {
         [ $((n % 10)) = 0 ] && echo "  round $n: $(tail -2 <<< "$out" | head -1)" >&2
     done
 }
-echo "== $ROUNDS power cuts"
-lost=$(cuts "$ROUNDS" /root/notes); echo "$lost"
+echo "== $ROUNDS power cuts, SEED=${SEED:-1}"
+lost=$(ONCE=1 cuts "$ROUNDS" /root/notes); echo "$lost"
 check "no confirmed row was lost" [ -z "$lost" ]
+if [ -n "$lost" ]; then
+    # This one case is worth more than all others: both machines stay as they are, switched off.
+    KEEP=1; W=$(mktemp -d "${WORK:-/var/tmp}/kerm-pgcut-lost.XXXXXX")
+    client 'cat /root/notes' > "$W/notes"; db 'journalctl --no-pager -o short-precise -u pg' > "$W/journal"
+    db 'pg-agent order state' > "$W/state"; for v in $DB $CLIENT; do limactl stop -f $v > /dev/null 2>&1; done
+    say "kept: the VMs $DB and $CLIENT, and $W"; exit 1
+fi
 check "rows were confirmed at all" client "[ \$(grep -c ^confirmed /root/notes) -gt $((ROUNDS * 10)) ]"
 
 echo "== the checker is tested: $CONTROL power cuts with fsync off"

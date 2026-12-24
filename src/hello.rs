@@ -33,6 +33,9 @@ pub struct Hello {
 /// Counts a visit in the file `visits`. It is written aside first, so a power cut leaves the old number or the new one.
 fn count_in(folder: &std::path::Path) -> io::Result<u64> {
     let (file, new) = (folder.join("visits"), folder.join("visits.new"));
+    // An old and a new copy may share the volume for a moment. They take turns, or a visit is lost.
+    let turn = fs::OpenOptions::new().create(true).append(true).open(folder.join("visits.lock"))?;
+    turn.lock()?;
     let old = match fs::read_to_string(&file) {
         Ok(t) => {
             t.trim().parse::<u64>().map_err(|_| io::Error::other("the file `visits` holds no number"))?
@@ -328,6 +331,17 @@ mod tests {
         assert_eq!((count_in(&d).unwrap(), count_in(&d).unwrap()), (1, 2));
         fs::write(d.join("visits"), "").unwrap();
         assert!(count_in(&d).is_err(), "an empty file is not zero");
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn an_old_and_a_new_copy_lose_no_visit() {
+        let d = std::env::temp_dir().join(format!("kerm-hello-two-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir(&d).unwrap();
+        // Each call opens the files anew, as another process would.
+        let copy = || (0..50).for_each(|_| assert!(count_in(&d).is_ok()));
+        std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(copy))));
+        assert_eq!(count_in(&d).unwrap(), 201);
         fs::remove_dir_all(d).unwrap();
     }
     #[tokio::test]

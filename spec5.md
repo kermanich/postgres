@@ -1,12 +1,12 @@
 # postgres, build 5: production on your own machines
 
-Status: rewritten on 2026-12-22. **Only a part of step 1 is written** (section 11), and it has not run against a real server yet. Nothing else described here exists. Section 14 has the decisions. Numbers marked *(goal)* or *(estimate)* are not measured.
+Status: rewritten on 2026-12-22. **Only parts of steps 1 to 3 are written** (section 11). Nothing else described here exists. Section 14 has the decisions. Numbers marked *(goal)* or *(estimate)* are not measured.
 
 Adds the class `production`: three copies on three machines, no confirmed commit lost when one machine dies, restore to any second. The design is [`postgres.md`](https://github.com/kermanich/design/blob/main/base-resources/postgres.md). Two things differ from it: the copy agent and not the node agent ends a hung copy (section 4), and `from` in the spec instead of only an operation (section 7).
 
 ## 1. Scope
 
-**In:** class `production` with one or three copies, failover without the core, backup to S3 or to an NFS folder elsewhere, restore to a new database, a weekly restore test, minor updates, switch over, rebuilding a copy, the way from `dev`.
+**In:** class `production` with one or three copies, failover without the core, backup to S3, also on a server of your own elsewhere, restore to a new database, a weekly restore test, minor updates, switch over, rebuilding a copy, the way from `dev`.
 
 **Out, but it must fit (section 10):** a standby in a second cluster, shared recovery markers.
 
@@ -92,10 +92,23 @@ We do three things, all with Patroni and etcd as published:
 | New Patroni or pgBackRest | a new layer | a new archive |
 | Python with its packages, pgBackRest with its library | installed where they expect to be | need their own places and search paths |
 
-**The first way**, agreed with the release. The layers of the Postgres image stay as they are, byte for byte. A small program of ours, `kermanich-postgres-image`, unpacks the listed Debian packages after checking their checksums (planned, step 2: so far it takes no packages), adds the agent and the licences, and writes one uncompressed layer with fixed order, owners and times. Two builds are equal, and no container builder is needed. It uses no network and no clock, and refuses a package that is not on the list. Steps 1 to 4 need only pgBackRest and the agent in it.
+**The first way**, agreed with the release. The layers of the Postgres image stay as they are, byte for byte. A small program of ours, `kermanich-postgres-image`, takes pgBackRest and one library out of the listed Debian packages after checking their checksums, adds the agent and the licences, and writes one uncompressed layer with fixed order, owners and times. Two builds are equal, and no container builder is needed. It uses no network and no clock, needs the program `xz`, and refuses a package that is missing or has other bytes than the list says. So far the list has only amd64. Steps 1 to 4 need only pgBackRest and the agent in it.
 
-- The release writes the digest of the image into `images.json`. If that file is missing or cannot be read, the engine refuses `production` and says so. It never falls back to a tag or to another image.
-- **A new release does not restart databases.** The image that a database runs is kept in its state and changes only as an ordered update.
+- **How it gets onto the machines.** `kermanich-postgres-image postgres …` adds the image to the `images.tar` of a release, and takes no other base than the one listed in `src/image.rs`. The engine is built with its digest and names it `docker.io/library/postgres@sha256:<digest>`: our part comes from `images.tar`, and the layers of the base, which we do not hand out, from their own registry. An engine that was built without a digest refuses `production`. It never falls back to a tag or to another image. Built and tried with the real base; no release carries it yet (planned). No test has fetched the base from Docker Hub under our digest. Before 2026-12-23 it would have failed on a machine that had asked Docker Hub for nothing before: the agent sent no token there when the manifest came from `images.tar`. A test with a registry that wants a token shows the repair (`node`, `images.rs`: `what_the_release_lacks_comes_from_a_registry_that_wants_a_token`).
+- **A new release does not restart databases.** The image that a database runs is kept in its state. When a release brought another one, `status.update` says so, and `kermanich operate Postgres/orders update` takes it, with one restart. `images.tar` has only the image of its own release. So a machine that never had the older one cannot start such a database, for example after a dead machine; the reason then names this command. The weekly test always takes the image of the release and needs no order.
+- **During an upgrade** the engine is new before the last agent is. A new database or a weekly test then waits on a machine whose agent is not upgraded yet, and the reason says that. A waiting test does not count as a bad backup.
+- An update stays within one version of PostgreSQL, because there is only 18. Three things hold it there: the program that makes our image takes no base of another version, the engine offers no image of another one as an update (`names::MAJOR`), and a `version` other than 18 in the files is refused.
+- **Our image exists for `amd64` only.** The engine says so in `processors` of the pod, so the copies, their disks and the weekly test go only to such machines. **The word alone never restarts a database:** the core leaves it out of the pod of a part that was made without it, and during an upgrade out of every new pod, because the programs of the release before cannot read it. The engine takes a pod without it as it is. The plan refuses a new database if there is none (`core/spec4.md`, section 5).
+- **The engine is on another machine than the copy** as soon as another member leads. It talks to the server on 5432 and to the copy agent on 8099. Only 5432 is published, because no program needs the other one. The rules for both are made by the core (`core/crates/control/src/network.rs`):
+  - A port that a part names and does not publish, today only 8099, is open for **the machines with a core** and for nobody else: not for other programs, other machines or callers from outside. A rule that people write opens the published ports of such a copy, and never this one, also with `to: any` or with its number.
+  - Which machines have a core comes from the last list of members that was known, not from who leads. So nothing changes when the lead moves. If no list was ever known, every machine of the installation counts, and nothing but machines ever does. What 8099 takes is signed all the same.
+  - Agents of the published version understand it: the machines with a core are in the picture as the copies of one more sender, not as a new word, for which they would refuse the whole picture.
+  - It is not a port in the `StatefulService`: its ports are part of the version of the pod, so that would restart every running database.
+  - Both ports stay open while the database is on its way out, because the engine still has to end what is in it.
+
+  Before 2026-12-23 neither was so: 8099 was closed for every other machine, and 5432 closed as soon as a database was to be deleted. The repair has a unit test; its run on several machines is still to come.
+- **An upgrade of the engine never restarts a database that nobody asked to restart.** `tests/published/<commit>/` holds databases as the engine of a published state made them: the object, what the engine remembers, and all parts. `tests/published.rs` lets this engine take them over, and no part may change. So far there are the six kinds that 528fa67 can make: classes `dev` and `production`, each plain, with an extension, and after a rotation. Backups came later. Before each publication the engine that goes out writes its own folder, and all folders stay.
+- **The public authorities** come from Debian's package `ca-certificates`, because the base holds none. It is in the image whole and unmodified. Beside it lies `/etc/ssl/certs/ca-certificates.crt`, one file with all of them, which Debian's script would make when the package is installed; ours has the same bytes as that script with `LC_ALL=C`, and the test compares them. So a login needs `ca` only for a server with an authority of its own. With a certificate that nobody known has signed, the object says so and names `ca`. The list is as old as the image: a new one comes only with a release.
 - Without internet: (planned). There is no command yet that puts an image from a file into a registry.
 
 ## 3. The promise
@@ -164,6 +177,17 @@ Nothing changes for the program: `uses: [{ref: Postgres/orders, as: DB}]` gives 
 - Programs have to connect again after a failover. The guide says so, and what to do with a commit whose answer was lost.
 - The certificate comes from an authority of this one database, kept as a `Secret`. The 24-hour certificates of copies are not enough: they run out if OpenBao is away for a day, and the database would stop with them.
 
+### The way out
+
+`backup.to` is the first declared target that opens a way out for programs. OIDC providers and registries are called by the core and the agents themselves. Others will copy this, so this is the rule:
+
+- **Exactly one server and one port:** those that stand in `backup.to`. No patterns, no ranges.
+- **Only the programs of this database:** its `StatefulService` and the `Job` of its weekly test. A database that begins with the backups of another one may reach that one's server until the restore is done, and only if the other one agrees (`role: restore`).
+- **Only while `backup.to` stands.** Taken out of the file, the way closes at once. A database that is being deleted keeps it until its last program has ended, because that one still sends the end of the log.
+- **The plan says it** in a line of its own when the way opens, changes or closes. It also names machines whose agent is too old for it. In a namespace that is open anyway it says nothing.
+- **A name instead of an address** counts for the addresses that our resolver told this program. If the name changes its address, the new one opens with the next question, and the old one stays for 48 hours, so that a long upload goes on. A name that leads to an address inside of the installation, to a machine or to 169.254.169.254 opens nothing. How: `node/spec7.md`, section 7.
+- **When `deny` comes to `NetworkPolicy`** (planned; today the field is refused, so nothing can forbid this way), a `deny` has to win over it, and the plan has to say then that the backup will not work.
+
 ## 6. Backup
 
 ```yaml
@@ -172,16 +196,41 @@ name: orders
 spec:
   class: production
   backup:
-    to: {bucket: orders-backup, endpoint: https://s3.example.com, login: Secret/backup-login}
-    window: 14d
+    to:
+      endpoint: s3.example.com
+      bucket: orders-backup
+      login: Secret/backup-login    # keys: key, secret, ca. For StatefulService/orders-pg
+      reader: Secret/backup-reader  # can only read, for Job/orders-pg-test and for restores
+    days: 14
 ```
 
-- **Where to:** an S3 bucket, or a folder on an NFS server. Both have to be outside this installation. The plan refuses a `Bucket` of the same installation, unless it has a copy elsewhere.
-- **What:** the log continuously, at least every 60 s; a full backup each week, a difference each day. From the primary, with low priority. Backups from a standby come later.
-- **Encrypted before it leaves the machine** (pgBackRest, AES-256). The key is a `Secret`, and so it is part of the backup of the control plane. **A plan for `production` is refused if the control plane has no backup elsewhere**, because then the key could be lost together with the machines.
+- **Where to:** an S3 bucket outside this installation. The plan refuses a `Bucket` of the same installation, unless it has a copy elsewhere.
+- **What:** the log continuously, at least every 60 s. PostgreSQL can only restore to a moment that has a change after it, so an idle database gets an empty one each minute; a full backup each week, a difference each day. From the primary, with low priority. Backups from a standby come later.
+- **A difference holds only the changed blocks** (`repo-block`), and small files travel together (`repo-bundle`). Without this one changed page would send a whole file of up to 1 GB each day, and a new database would be a thousand files.
+- **A key never goes because our own store knows of no backup.** Its deletion always waits for a signature. After a restore of the control plane the store may be from before the first backup, or name another place than the one where the backups are. So a deleted database is noted down also when no moment of its backups is known, the question says that and names every earlier place as well, and the restore looks into the folder itself. If one folder has noted moments and a newer one has none, `newest` means the one with moments. **Tested** in `core/crates/control/src/tests/origin.rs` (`a_key_whose_backups_nobody_has_noted_is_kept_as_well`, `the_key_of_a_deleted_database_never_becomes_the_one_of_the_next`). **Not run yet:** a control plane that is restored to a random moment between the key and the third backup, with real backups in the folder.
+- **The list of folders** in the state of the database says which keys are still needed. An entry that cannot be read is no missing folder: the engine then stops, changes nothing and says which entry it is. If an older engine has left the list out, the folders are known again by the names of their keys (`decide.rs`: `a_folder_that_cannot_be_read_stops_everything`, `folders_are_known_by_their_keys`).
+- **Encrypted before it leaves the machine** (pgBackRest, AES-256). The key is a `Secret`, and so it is part of the backup of the control plane. **A backup counts as `good` only when a backup of the control plane holds its key,** or all of it could be lost together with the machines. That one is made every 15 minutes when something changed. Until then the status is `never` and says why, and after an hour there is an alert. (planned) A plan for `production` is refused if the control plane has no backup elsewhere.
 - **Against a thief or a mistake:** the bucket needs versions, and the login must not be allowed to delete versions. Both are checked at the first use and each day, by trying it on an object of ours. pgBackRest can read a bucket as it was at an earlier moment.
-- **NFS** *(step 8)*: a database copy never mounts the folder, because a server that is away would hang it. A small copy of its own, the keeper, mounts it and receives the backups with TLS. If NFS is away, only the backups wait. A folder has no versions, so it protects less against a thief. The status says that.
-- **Old versions have to go some day.** The login cannot remove them, so the server does, by a lifecycle rule. Versity's server 1.12.0 has none for a folder (looked up in its source, `backend/posix/posix.go`): there old versions pile up until somebody with the first login removes them. It also needs `--fsync`, or a confirmed object can be lost with the power. `e2e/backup/run.sh` tests this server, the rights and pgBackRest (not run yet).
+- **On a machine of your own:** `kermanich backup-server` (core, `crates/setup/src/keeper.rs`), which installs the Versity S3 Gateway 1.12.0, unmodified, on a machine that is not part of the installation. It takes the place of the keeper for NFS that stood here before, so there is one way for databases and volumes. Only local disks, no NFS.
+  - **Rights:** each folder is a bucket of its own, with a login that writes and one that reads. Neither can remove a version. Logins are made over a port that only that machine reaches. One bucket for all would not do: the server keeps the table of rights in an attribute of the folder, and ext4 has 4 KiB for all attributes of a file.
+  - **Each folder has a limit,** or a stolen login could fill the disk with junk that never goes. The server has no limits of its own; it only passes on what the quota of the file system says, and that is off on most disks. So a watcher takes the right to write from a login whose folder is above its limit, and gives it back when it is below. Reading, restores and the note about a good check go on. It looks every 20 s and counts when the disk got so much fuller that somebody may have reached the limit, and otherwise after a hundred times the time that a count takes, between a minute and an hour. Unfinished uploads count, which no list of files shows. Each file counts for at least 16 KiB, because many tiny files use up the entries of ext4 and not its bytes. All limits together are at most 90 % of the disk, and below 5 % free nobody may write, so that the server itself always can. Unfinished uploads go after two days.
+  - **The agent reads this status** every five minutes. From 80 % of the limit or 90 % of the disk on, the backup is `behind` with the reason. pgBackRest itself would only see a broken connection.
+  - **Removing a folder or an old history** is a command on that machine, with its name typed again. It is outside of the installation, so no signature of the installation is asked for. Before that it names the databases that wrote there in the last day (the weekly test writes the name of its database into its note; nothing is decided by it). Then the login stops, and the daily look deletes everything after 7 days, counted by the clock and by its own runs, whichever is later. `backup-server keep` takes it back until then, `--now` deletes at once. An old history that somebody wrote to in the last day stays after the 7 days too: then it was the wrong one.
+  - **Old versions** pile up, because this server knows no lifecycle rules (501). So a timer removes them, with the login of root that never leaves the machine. A version goes only if it has been hidden for 30 days, 30 daily looks lie after that, and a check that began after it was hidden was good, is at most 15 days old, and says that the window is still whole. Such a check read only what is visible, so it proves that the hidden version is not needed. The server needs no key for that.
+  - **A file whose content was ever changed loses no version,** except `backup.info` and `archive.info`. A thief could delete a file and then write junk, or the other way round, and the good version would look merely deleted.
+  - **The note about the check** is `good/<path of the repository>`, and only the reading login may write it. So the weekly test reads every file of all backups there (`pgbackrest verify`). It also looks for gaps in the log: `verify` does not call a missing piece an error (pgbackrest/pgbackrest, `release/2.60.2`, `src/command/verify/verify.c`, "Need to do the final reconciliation"), and a restore of the newest state ends at the gap without a word.
+  - **The last note.** A repository that somebody gave up, as the volume of a deleted service, gets no check any more, and its hidden files would stay for ever. So the reading login may write `"gone": true` once its last backup is hidden. It counts only while this server itself sees nothing visible below that path; then the hidden files go after the same 30 days and 30 looks, however old the note is. A repository without any note is named by `status`.
+  - Lists go folder by folder: for each page of 1,000 names the server walks through the whole tree from the start (versity/versitygw, `v1.12.0`, `backend/walk.go`, `WalkVersions`), so one list of all takes time with the square of the number.
+  - It runs with `--fsync`, or a confirmed object can be lost with the power. arm64 is refused until its program is approved.
+- **Tested on 2026-12-22** with pgBackRest 2.60.2 and Versity's server, a small database and one machine (`e2e/backup/run.sh`): the login cannot delete a version, switch versions off, change the policy or reach another folder; backup, expiry and restore to a moment work with it. After somebody with the login had deleted everything, a restore from the bucket as of an earlier moment gave exactly the rows of that time.
+- **The backup server on a machine of its own** (Debian 13, x86-64, a disk with ext4, `core/e2e/backup-server/run.sh`, 2026-12-22): 20 power cuts lost none of the confirmed files (3,118 files were compared after the last one, 620 of them hidden); without `--fsync` a confirmed deletion was gone after the first cut. A lost machine with its disk saved, and a lost disk, come back as the guide says. A login that writes without end was stopped after 20 to 40 s with up to 0.4 GiB in a folder of 0.2 GiB, by files, by unfinished uploads, and by 2,271 tiny files at a limit of 2,048; the other logins went on. On a disk without one free byte it refuses with 507 and keeps nothing half. **From the release 1.11.0 to 1.12.0 and back** (2026-12-23, on such a virtual machine): a client went on writing, 2 of its calls failed during the restart, and each file that the server had confirmed was there with its content: 803 after the update, 158 of them hidden, and 1,069 after the way back, 210 of them hidden. Keys and logins stayed the same, and each login may do what it did before. Not tested: arm64.
+- **Two machines and a person** (`e2e/two-machines/run.sh`, 2026-12-22): the runner of the docs carries out the guide `operate/backup-server.md` as it stands, with the installation, the backup server and the computer of the person on three VMs, a real name, certificate, SSH and key. Then the weekly test, a restore, and a server that is away for some minutes. A new installation lets no program out. On that day the guide had a `NetworkPolicy` for it. Since 2026-12-23 `backup.to` opens the way by itself (see "The way out"), and the test tries this too (34 checks): another port and another machine stay closed; a name that moves opens its new address, and the old one stays; a name that leads to a machine of the installation or to 169.254.169.254 opens nothing, although somebody listens there; a changed `endpoint`, and a removed `backup.to`, close the way at once while the same server runs on; a restore finds its way as well.
+- **How long the weekly test takes** (`MANY=` of `e2e/backup/run.sh`, server, database and test on one machine with 24 threads, 2026-12-23): 10,000 full pieces of the log, 7.1 MB each after compression, 207 s and at most 74 MiB for agent and pgBackRest together, so about 340 MB/s. 200,000 nearly empty ones 1,187 s. All pieces had the same content and lay in the memory of the machine, so real disks and networks are slower. The `Job` may take 12 hours: with 1 Gbit/s that is enough for about 4 TB of backups (calculated). If it does not finish, nothing is removed on the backup server and the object says that the test failed. More than that needs another way (planned).
+- **A restore that fails is tried again** when the copy says that both disks are still empty, and the object shows why the last try failed.
+- **Each database has a key and a folder of its own,** `<folder>/postgres/<ID>/<system identifier>/`. A database that was made anew has another identifier, so two histories never mix.
+- **If the settings or the login are wrong,** the database runs and keeps its log until it can go. The status says why. An answer that cannot be read is "not known", never "no backup".
+- **The key of a folder cannot change;** a new folder begins with a new key. With another key the agent writes nothing, says "not known" and keeps the log.
+- **When somebody has seen the key:** `kermanich operate Postgres/orders new-backup-key`. The database restarts once, begins the folder `<ID>-2` with a key of its own, and makes a whole copy at once. The old folder and its key stay as long as a moment in the window needs them. A restore takes the folder that holds its moment. **Between the change and the end of that first copy no moment can be restored;** `status.backup.gaps` names this time, and the plan refuses a `from` in it. What lies in the old folder can still be read by whoever has the old key: delete it in the bucket if that is worse than losing those days.
 - We never set `archive-push-queue-max`: it throws the log away and reports success.
 
 **The gap after a failover.** With `archive_mode=on` a new primary does not archive what the old one had not yet sent. The agent of the new primary therefore compares the archive with its own log, sends what is missing, and only then calls the restore window whole. Standbys keep the log until it is in the archive.
@@ -194,12 +243,14 @@ Postgres/orders   Ready   primary orders-2, 3 of 3 copies up to date
   last full       2026-12-20 03:10, 41 GiB        last tested   2026-12-21 04:00, 18 min
 ```
 
-| Behind | Shown | Alert |
+| What | Shown | Alert |
 |---|---|---|
-| oldest log not sent > 5 min | condition `BackupBehind`, with the reason in plain words and the time left until the disk is full | – |
-| > 15 min | the same | yes |
-| WAL volume over 50 %, or a gap in the archive | the same, "restore is not possible between … and …" | urgent |
-| no successful restore test for 14 days | `restoreWindow` is broken; plans that require it fail | yes |
+| the oldest log waits for more than 5 min, or a backup failed | `status.backup.word: behind`, with the reason | `backup:…/data`, urgent, after 10 more minutes |
+| the place does not answer, or its answer is not understood | `not known` | the same, after 30 min |
+| there is none yet | `never` | the same, after an hour |
+| a restore test failed | `status.backupTest.word: failed`, with the reason | `backup:…/test`, at once |
+| no good restore test for 14 days | `lastGood` | `backup:…/test` |
+| the volume for the log is over 50 % full (planned) | the time left | urgent |
 
 The database keeps running in all these cases.
 
@@ -213,13 +264,44 @@ spec:
   from: Postgres/orders@2026-12-22T14:20:00Z
 ```
 
-- **Always a new database.** The old one is never written over. `from` is read once, when the database is made, as with `Volume`, and cannot be changed later. The design feared that a restore in the spec could run twice. It cannot, because of the last point below. (planned) `kermanich operate Postgres/orders restore --at …` proposes this object.
-- `from` can also name a bucket directly, for the day when the old installation is gone.
-- Before it starts: is the moment inside the window, is the archive whole up to there, is there room. Afterwards the status shows the last transaction it contains and its time.
+- **Always a new database.** The old one is never written over. `from` is read once, when the database is made, and may stay in the file. Changed later, it is refused. `@newest` takes all that arrived.
+- **The old one has to agree:** its `access` lists the new one as `restore`. This role opens the key of its backups and nothing else, also not to the same namespace. Without it the plan refuses and shows the line to add. The `Secret` in `reader` has to name `StatefulService/orders-restored-pg`.
+- **The new one is independent.** It has its own key, logins, folder and history. The engine renames the database and its roles in one transaction and gives new passwords. Once it is made it no longer needs the old one.
+- Before it starts, the plan checks that the moment is not before the oldest backup. (planned) Is the archive whole up to there, and is there room.
 - Programs move over by changing `ref`. That is an ordinary commit with a plan.
-- **`initdb` and `restore` run only if** the volumes are empty, no other copy answers with data, the status remembers no system identifier, and the place for backups has no history under this name. **"Cannot be read" counts as "has history":** the copy waits and says why. If all copies are gone the state is `Missing`, and a person decides.
+- **An empty database is made, or one is restored, only if** both disks are empty and this object never had a database. **"Cannot be read" is not "empty":** the copy waits and says why. If the disks of a known database are empty, the state is `Missing` and a person decides. Then `from` does not count again.
 
-**Restore test, each week:** a `Job` restores a random moment into scratch space, runs `pg_amcheck`, reads every row, and notes how long it took. It needs free space for the whole database on one machine. Without it, the test does not run and the status says so.
+**If all copies are gone, the same object can come back in its place** (built, tested with unit tests; the test on machines is in `e2e/two-machines/run.sh` and **not run yet**). To the question `Missing` comes the answer `from-backup`, or `from-backup@<moment>`, so no program needs another `ref`. It writes nothing over, because it counts only while the copy itself says that both disks are empty. If the server runs and only the database in it is gone, somebody dropped it, and the way stays a new object. Each lost `Volume` asks first, and is answered with `create-empty`: only then does the copy see empty disks. (planned: one answer for all, with `core/spec17-full-restore.md`)
+
+- **The question comes back** when no restore has worked for an hour, with `from-backup` (also another moment) and `recreate`. The reason stands in the log of the copy.
+- **If the server runs and only the database in it is gone,** the answer changes nothing and says so.
+- **A new folder and a new key**, as after `new-backup-key`. The restored database has the identifier of the old one, and the old one may still be alive: two that write their log into one folder destroy each other's history. The number of the folder comes after the highest one in the state. (planned, for a control plane that was itself restored: after the highest one **in the place**, because the state may then be older than the last change of the key.) If the place holds a folder that the state does not know, the question says that newer backups are there and cannot be read.
+- **New passwords** for all roles, because those in the backup and those in the restored secrets may be of different days.
+- `dataGeneration` rises: a migration that ran after that moment is missing.
+- The question names the first moment that can be restored, and that everything after the chosen one is lost. (planned) It names the last one too. In a drill it writes no backups.
+
+**If the old object was deleted** (built 2026-12-23: `core/crates/control/src/past.rs`; unit tests there and in `src/decide.rs`, `e2e/backup/agent.sh` for the folder. **Not run yet** on machines with a deleted database). The database goes with one signature, and each of its keys only with another one. If more than a fifth of the objects of its target go at once, the brake for mass deletions asks for each of its parts as well. In the same step in which the database goes, the core writes a record:
+
+- ID, name and class, and the namespace as (ID, `made_at`), as for volumes (`core/spec16-volume-backup.md`)
+- the number that PostgreSQL gave it: without it a restore cannot begin
+- `backup.to`: server, port, bucket, region, and the names of the two login Secrets, but no login
+- for each folder its number, a reference to its key (never the key), and the moments: from when, and **at least until** when. Pieces of the log may have arrived after the core heard of the folder for the last time, so a restore looks into the folder itself
+- when it was deleted, and who signed
+
+No rows, no sizes, no names of roles, no password. It stays as long as one of its keys, and `status` counts such records, with ID and moments. A database without `system` was never made, and leaves none. **If the list of the folders cannot be read,** or an entry in it, the database does not go: it says `NotUnderstood`. Before 2026-12-23 such an entry was left out without a word, and a run on machines, with an older engine beside a newer core, lost the record that way (the key and the backups were still there).
+
+- **The key has the ID of its database in its name** (`orders-pg-backup-<8 characters>`). Before, a database that was made again under the same name took the old key for its own, and whoever signed that one away later would have lost both.
+- **The key waits for the record.** Until the database is gone nobody can sign for its key, because nobody could say yet what goes with it. After that the question names the database and the moments of this folder, and for the last key that nobody can bring this database back afterwards. The record goes with it. The audit log keeps which database that was, who signed, and when.
+- **Who may bring it back.** (1) The same namespace, if it is still there: whoever may write a `Postgres` there, with `from: Postgres/<ID>@newest` or a moment. The old name gives a refusal that names the ID. Nobody is left who could agree, so it needs a **signature** before the engine sees anything (step `read-deleted-database`); the question names the database, the day of its end and the moments. (2) A namespace that was made again under the old name: only an owner of the installation, with a reason, by `kermanich backup adopt <namespace>`, which lists volumes and databases together; and then the signature as in (1). The name alone opens nothing, and a `made_at` of 0 is refused. (3) Any other namespace: nobody.
+- **It becomes a new object** with a key and a folder of its own. For the old key it gets a `Secret` that only leads to it (`again-pg-source-<8 characters>-<folder>`), and that goes when the new database is born. Two people may ask for the same old one at once: both get theirs, each with a signature.
+- **While somebody has signed for a restore, the key cannot go,** also not with a signature that was given before.
+- **The old folder is only read,** also when a restore is broken off in the middle: no `expire`, no `stanza-create`, no file of ours. It gets the login `reader`, which the server lets write nothing there. The test kills a restore while it reads, and compares name, time and content of every file before and after.
+- **Databases that were deleted before this** leave no record, and none is made for them. The guide says so.
+- **Not covered:** an older backup of the control plane still holds a key that was signed away since. (planned: say so in the question)
+
+**If everything is gone:** first the control plane is restored from its own backup, which holds the keys. Then this is the ordinary case. So a backup of a database is called good only when a backup of the control plane has its key (section 6).
+
+**Restore test, each week:** the `Job` `orders-pg-test` restores a state into empty folders that are thrown away, compares every index with its table (`pg_amcheck --heapallindexed`) and reads every row (`pg_dumpall`). One time in two it takes the newest state, else a moment that nobody chose. It needs free space for the whole database on one machine.
 
 ## 8. When things fail
 
@@ -248,14 +330,32 @@ With exactly three machines a lost one cannot be replaced elsewhere. The databas
 
 ## 9. From `dev` to `production`
 
-Change `class: dev` to `class: production` in Git. The reverse is refused.
+A new object, as for a restore, so nothing is written over and the old one is a way back. Both live in one namespace.
 
-1. The plan shows the size, the time without writes *(estimate from the size)*, and what blocks: extensions, too few machines, no place for backups.
-2. The engine makes the new server and its first backup.
-3. It closes the old database for writes, copies it with `pg_dump` and `pg_restore`, and compares every table by count and checksum.
-4. **Any difference: the old one is opened again,** nothing was switched, and the status names the table.
-5. Equal: consumers get the new address and start again one after the other, as with any changed `Secret`.
-6. The old database stays, closed, until a person signs its deletion.
+```yaml
+kind: Postgres
+name: orders-prod
+spec:
+  class: production
+  from: Postgres/orders      # no moment: the living database
+```
+
+1. The old one lists the new one in its `access` as `restore`. This gives the new one the login that only reads, until the copy is done.
+2. **Rehearsal:** the whole copy with every comparison, while the old one stays open. `status.copy` says how long it took and how large it was. Both sides are read in the state of one moment, so rows that are written meanwhile are no difference.
+3. **The real run** begins with one line in the old one: `movedTo: Postgres/orders-prod`. The plan refuses it before the rehearsal was good, and says for about how long writes will stop. That is the time of the rehearsal, so it is an estimate: a database that has grown takes longer.
+4. The old one is closed: a trigger refuses each new login of `app` and `owner` with `moved to Postgres/orders-prod`, at once and not after a time-out, and the open sessions end. `reader` may still read.
+5. `pg_dump` and `pg_restore` copy it into an empty database, and every table is compared by its number of rows and a sum over all of them. Sequences are compared too.
+6. **Any difference, or a failure: the old one is opened again** by itself, and the status names the table. Nothing is tried again before a person says so. Nobody ever gets a connection to a copy that is not whole.
+7. Equal: programs move over by changing `ref`. Writes stop until that commit is out.
+8. The old one stays, closed, until its deletion is signed. **If the new one is given up,** the line `movedTo` is taken out, and the old one takes writes again. What was written to the new one is not in it, and the plan says so.
+
+**When a copy may be thrown away.** Each try begins with an empty database, so the one before it is dropped, without a signature. That is right only as long as nobody but the engine has ever had a login there. The mark `copying <number>` of the database does not prove it: an engine of a release before 2026-12-23 does not know the mark, takes the half copy for its own database and gives it to programs. The proof is in the catalogue of the server: our logins are made closed and without a password, and only one that is given out gets a password.
+- Is a login open, the engine drops nothing and asks (`HalfCopy`). `keep` goes on with the database as it is, `again` throws it away and copies anew. For `again` somebody has to sign, and programs keep their connection until then.
+- The server looks once more, under the lock under which logins are opened, right before the drop. It refuses if a program ever had a password there, or if any login exists that is neither ours nor an administrator.
+- The mark is in the catalogue and not in the database: PostgreSQL makes no database inside a transaction, and what lies inside is replaced by the copy. The database gets its mark under a name with our ID, and its real name after that, so none without a mark ever has that name.
+- **Tested:** both answers with the state that the older engine writes (`decide.rs`). With the published engine itself (528fa67), a real server, a real agent and a program that writes: `OLDER=` of `e2e/backup/run.sh`, passed on 2026-12-23. The old engine took the half copy for its own and gave a password out. The new one asked and ordered nothing that drops, its server refused `renew` without a signature, and after `keep` the row of the program was there, with the same login.
+
+Limits: large objects (`lo_create`) are not copied, because the login that reads may not see them; then the copy fails and says so. Roles, grants and event triggers that somebody made by hand are not copied. If the core cannot see the other object, nothing is closed and nothing is opened.
 
 For large databases the time without writes is long. Logical replication without the pause comes later. `copies: 1` to `copies: 3` works in place, without a pause.
 
@@ -267,7 +367,19 @@ For large databases the time without writes is long. Logical replication without
 
 ## 11. Order of work
 
-**Step 1 so far:** the copy agent for one copy, the signed orders, the certificates, our image without added packages, the engine's side, the checker and the test script `e2e/one-copy/run.sh`. Unit tests only. Missing: the 200 power cuts, `images.json`, a choice of sizes and settings, and a run on a whole installation.
+**Step 1 so far:** the copy agent for one copy, the signed orders, the certificates, our image, the engine's side, the checker and the test script `e2e/one-copy/run.sh`. A short run with 5 power cuts lost no confirmed row, and with `fsync` off the checker found the loss at once. **200 power cuts of a virtual machine lost none of 1.34 million confirmed rows** (2026-12-22, one copy, one host; a disk that lies about its cache is not covered). Missing: a release that carries the image, the list of packages for arm64, a choice of sizes and settings, and a run on a whole installation.
+
+**Step 2 so far:** the agent makes backups by itself and restores a new database on a signed order. The engine has `backup`, `from` and `new-backup-key`, the core checks `from` in the plan and has two alerts, `backup:…/data` and `backup:…/test`. Missing: the default place of the installation, histories of deleted databases, and the gap check, which only matters with three copies.
+
+**Step 3 so far:** the weekly test as a `Job`, and the way from `dev` to `production`.
+
+**Tested on 2026-12-22** with real programs in one container (`e2e/backup/run.sh`: PostgreSQL 18.7, pgBackRest 2.60.2, Versity's server, the engine and its agents, small databases): a restore gives exactly the rows of its moment, also after everything was killed; the weekly test finds an index that no longer fits its table, which neither PostgreSQL nor a dump notices; with a wrong login or key the database runs on and keeps its log; a database restored through the engine has new names, logins and a folder of its own; the way from `dev` with a rehearsal under writes, a failure in the middle, the refusal and the way back. **Not tested:** a whole installation with the core, large databases, a slow or full bucket.
+
+**Found by these tests:** libpq cannot log in to a server whose certificate is signed with Ed25519, because the password is tied to the certificate and that signature names no digest. So each copy signs its certificate with a P-256 key of its own, between it and the authority of the database. Programs need a TLS library that can check Ed25519 for the authority. OpenSSL can since 1.1.1. Older Java versions cannot; which ones was not tried.
+
+**The authority never changes from one release to the next,** because programs keep it and check every later certificate with it. A test holds its bytes (`agent/keys.rs`). It did change once, before the class was open: the authority of the releases before 2026-12-23 allows no certificate in between, so OpenSSL refuses the copies of today with it ("certificate verify failed"), and rustls accepts them. Found with the published engine and a new agent on 2026-12-23. No user has such an authority, because those releases refuse `class: production`.
+
+**`archive_timeout` can sleep after a restart.** PostgreSQL 18 starts its checkpointer before the recovery ends. If that process goes to sleep before then, it sleeps for `checkpoint_timeout` (15 minutes with our settings) and does not look at `archive_timeout` (postgres/postgres, `REL_18_STABLE`, `src/backend/postmaster/checkpointer.c`, `if (XLogArchiveTimeout > 0 && !RecoveryInProgress())`, read on 2026-12-22). Measured with plain servers and `archive_timeout=10s`: after an orderly restart 10 of 12 sent nothing for 40 s, and all of them after `pg_reload_conf()`. So the agent wakes that one process with SIGHUP once after each start. Without it a machine that breaks soon after a restart could lose up to 15 minutes instead of about one.
 
 Each step is shared and tested alone. `production` with one copy opens after step 3, with three copies after step 7. Before that it is refused, unless a setting for tests allows it.
 
@@ -280,14 +392,14 @@ Each step is shared and tested alone. `production` with one copy opens after ste
 | 5 | Patroni and etcd under the agent: settings, place of the etcd leader, the guard | postgres | section 12, A and B, with the known loss found in the bad layout |
 | 6 | Three copies on machines: rebuild, change of members, certificates | postgres | section 12, C. **The gate of section 2** |
 | 7 | Hand over, updates, `replace`, disks, `allow-solo`, `force-primary` | postgres, core, node | all of section 12 |
-| 8 | NFS keeper, guides, runbooks, reference | postgres, site | each guide run once by the test |
+| 8 | The backup server on a machine of your own, guides, runbooks, reference | postgres, site | each guide run once by the test |
 
 **After step 3 there is something useful:** one server with tested backups. Size: 6,000–8,000 lines with tests *(estimate)*.
 
 **Needed from others**
 - **node, core, sdk:** `questions` and the address (step 4) are not built today. An agent without them is refused by the plan, until `upgrade finish`.
 - **sdk:** `Volume.maxSize`; the fields `backup`, `copies`, `maintenance`, `from`; the operations of section 8.
-- **release:** runs our image program, lists and signs its layer, writes `images.json`. The complete image goes to a registry, `ghcr.io/kermanich/postgres` (planned). The address can be replaced, for example in a test.
+- **release:** runs our image program and builds the engine with the digest that it prints (section 2). The complete image in a registry of ours, `ghcr.io/kermanich/postgres`, waits for the open question in section 14 (planned).
 - **node:** no change to the rule that a machine short of memory does not restart copies.
 
 ## 12. Tests
@@ -314,7 +426,7 @@ Each step is shared and tested alone. `production` with one copy opens after ste
 
 ## 13. Downloads
 
-On 2026-12-22 the owner approved the packages of step 2 and the test server for amd64; they lie on the test host. Not approved: arm64 of step 2, and everything of step 5. Sizes and checksums (SHA-256) come from the package lists of the makers, read on 2026-12-22. The image holds amd64 and arm64.
+On 2026-12-22 the owner approved the packages of step 2 and the test server for amd64; they lie on the test host. On 2026-12-23 `ca-certificates` was approved, to ship it unmodified. Not approved: arm64 of step 2, and everything of step 5. Sizes and checksums (SHA-256) come from the package lists of the makers, read on 2026-12-22. The image holds amd64 and arm64.
 
 | For | What | Source | Bytes | SHA-256 |
 |---|---|---|---|---|
@@ -325,6 +437,7 @@ On 2026-12-22 the owner approved the packages of step 2 and the test server for 
 | | the same, arm64 | | 453,852 | `241a6df5141c3c521567143321d34dbced69638df6c12faeb998d6591d1c101b` |
 | | `libssh2-1t64_1.11.1-1+deb13u2_amd64.deb`, needed by pgBackRest | deb.debian.org | 245,240 | `dbb1024c192d4d292b7cfa902b96076cfe81b56a5eed4fb28da36e8bf543e49a` |
 | | the same, arm64 | | 236,268 | `245565f4ce5493d67a3c54e26bc3d9cf28b1b70eeb912de7cda61af52268017d` |
+| | `ca-certificates_20250419+deb13u1_all.deb`, the public authorities, for both processors. MPL-2.0 for the certificates, GPL-2+ for the scripts | deb.debian.org | 160,720 | `c10585ac22c7f617a73d394eea29ba71d0356f350ae973b19043d1b017f80f54` |
 | | `libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u3_amd64.deb`, only if the image lacks it | deb.debian.org | 699,724 | `e0c6b63ce4602a036a526f60fe5e6c1586710688058d98fc1001b9b3147b7efd` |
 | | the same, arm64 | | 631,428 | `a66b9c960acef8ed9653223cbd00b155a92ebb758ea13a788c41609246c23bc7` |
 | tests only | `versitygw_v1.12.0_Linux_x86_64.tar.gz`, an S3 server (Apache-2.0). To check: versions, and logins that may not delete them | github.com/versity/versitygw | 35,272,879 | `15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e` |
@@ -384,6 +497,40 @@ Taken on 2026-12-22 by the coordinator of the work:
 
 Open, for the owner: a complete image in our registry hands out Debian with its GPL programs. What does that ask of us (source, notices), and may the image be published at `ghcr.io/kermanich/postgres`? Steps 1 to 4 can be built and tested without it.
 
+### A small repair to come: "not ready" for a database that runs
+
+(planned) If only old passwords wait for a signature, as after a second `rotate` within an hour, `kermanich get` calls the database "not ready", and names the `Secret` that waits. The database runs and takes logins with the new passwords. It should stay "ready" and say what waits.
+
+### Open, for the owner: one signature for a database with all its parts
+
+Nothing of this is built. It would change what goes without a signature of its own, so it is not ours to decide.
+
+**Today** the gate of the core asks for every single object once more than 10 objects of a target, or more than a fifth of them, are to go within an hour (`core/crates/control/src/gate.rs`). On 2026-12-23 a database was deleted from a target with 24 objects. It has seven parts or more, so after the signature for the database there were five more for parts without any data: its `StatefulService`, a `Job` and three logins. The question for the key of its backups stood between them. That is the danger: whoever has signed five harmless questions does not read the sixth.
+
+**It also stops passwords.** A rotation makes three new passwords and deletes the three before them, and the brake counts these. On 2026-12-23, in a target with 18 objects, the second `rotate` within an hour waited for three signatures: "6 of 18 objects of this target are to be deleted". Nothing was lost, and programs had the new passwords. Whether an old password that nobody uses any more shall count is part of the same question.
+
+**Suggested:**
+
+1. **One question** names the database and every part that goes with it: kind, name, ID and step. What is not in it stands below: "these ask on their own".
+2. **One signature over exactly this list.** It answers only the brake, only for these IDs and steps, only for this plan, and for one hour like every other.
+3. **What comes later or differs asks anew:** a part that was made after the question, that has another ID, or that goes by another step.
+4. **A loss is never covered.** Keys, volumes and backups each ask on their own, as today. If a part gets something to lose after the signature, it asks.
+5. **Only parts that belong to nobody else.** One that a second object owns too stays, and is not in the list.
+6. The parts still count for the rest of the target. A second database that goes in the same hour meets the brake sooner, and not later.
+7. "The plan that was expected did not contain this delete" still stops everything, also a part in the list.
+
+**What is given up:** the brake looks a second time at each part. With one signature, whoever signs without reading loses all parts without data at once, and the database stands still. It can be made again from the files, because disks, keys and backups are still there.
+
+| | One deletion and its parts | Many at once | Data |
+|---|---|---|---|
+| Kubernetes `7a1b75d94198`, Apache-2.0: `apimachinery/pkg/apis/meta/v1/types.go` (`DeletionPropagation`), `pkg/controller/garbagecollector/garbagecollector.go` (`attemptToDeleteItem`) | whoever deletes the owner deletes all that names it as its owner and has no other. `Background` and `Foreground` only choose the order, `Orphan` leaves the parts. Parts that are made later go too | this code counts nothing and asks nobody | makes no difference here |
+| OpenTofu `4a6a490e3ab9`, MPL-2.0, read only: `internal/backend/local/backend_apply.go`, `backend_local.go`, `internal/tofu/node_resource_abstract_instance.go` | the plan lists every object, and one `yes` is for all of them. A saved plan is refused once the state has changed ("Saved plan is stale") | the same one `yes` | in the same `yes`. `prevent_destroy` makes the whole plan fail instead of asking, and is gone together with the block that has it |
+| Suggested | the list and the one answer as in OpenTofu, tied to IDs and not to a whole state: what somebody else changes elsewhere does not make it void | the brake stays, and sees the parts as one decision | always a signature of its own |
+
+**A second case for the same decision,** seen in a test on 2026-12-23. If the database cannot be read at the moment when its delete is ordered, for example because it is just restarting, nobody knows yet what is lost. The question then says only "this may lose data". After that signature a second question comes, "this loses the whole database orders", and it wants a signature too. That is safe, but one person signs twice for one thing.
+
+**Before it is built:** the table of all combinations in `gate.rs` gets the new input "named in a signature for its owner", and a test tries a part that was swapped, one that came later, one that is shared, and one that has something to lose.
+
 ## 15. Prior art read
 
 Read for ideas; no code was taken.
@@ -392,6 +539,7 @@ Read for ideas; no code was taken.
 |---|---|---|---|
 | Patroni 5.0.0 `b9178e7f`, 4.1.6 `6510101a`, MIT | `patroni/ha.py` (`_is_healthiest_node`, `enforce_primary_role`), `quorum.py`, `postgresql/sync.py`, `postgresql/rewind.py` (`_archive_ready_wals`), `dcs/etcd3.py` (`_update_leader`); `postgresql/__init__.py` (`pgcommand`, `_pre_promote`, `promote`); `docs/dcs_failsafe_mode.rst`, `replication_modes.rst`, `watchdog.rst`, `yaml_configuration.rst`; issues 3828, 3872, 3875; changes 3803, 3815, 3837 | all of it, as a program | the etcd leader is moved away; a guard before the rewind; the agent instead of a watchdog device |
 | etcd 3.6.18 `b75920ea`, Apache-2.0 | `server/etcdserver/server.go` (`MoveLeader`), `server/etcdserver/api/v3rpc/maintenance.go`; issue 22714, pull request 22850 | all of it, as a program; only the leader itself accepts the order to hand over | – |
+| CloudNativePG 1.31.0 `a2a22c88`, Apache-2.0 | `docs/src/recovery.md` | a restore is a new cluster, also from the store of one that is gone, and refuses to write its log into a place that has some | there a person has to have kept the place and the secrets; here the core writes them down when the database goes |
 | CloudNativePG 1.31.0 `a2a22c88`, Apache-2.0 | `docs/src/failover.md`, `instance_manager.md`, `wal_archiving.md` | wait until all receivers have ended before promotion; refuse an archive that has history | no Kubernetes API; the copies decide |
 | Zalando operator 2.0.3 `6e13f570`, MIT | `docs/administrator.md` | hand over before a machine is emptied | through `questions` |
 | Stolon 0.17.0 `bcea7a75`, Apache-2.0 | `doc/syncrepl.md` | after a restart, commits that waited become visible: only our own connections until a majority has them | the address leads there only after a first write on the new timeline is confirmed |

@@ -1,10 +1,10 @@
 //! Everything that talks to PostgreSQL. Names are quoted by the server's own `format`.
 use crate::{
-    agent::{http, keys::Keys},
+    agent::{copy::MOVED, http, keys::Keys},
     decide::*,
     names::*,
 };
-use kermanich_model::{Value, value::Map};
+use kermanich_model::{Id, Loss, Value, value::Map};
 use kermanich_proto::{
     Fault,
     engine::{Found, Outcome, Perform, Reading, Subject},
@@ -206,8 +206,11 @@ impl Postgres {
         let keys = Keys::new(key.reveal()).map_err(|e| bad(e.to_string()))?;
         Ok((keys.orders(), keys.authority_pem().map_err(|e| bad(e.to_string()))?))
     }
-    /// Gives an order to the copy. The answer is its state.
     async fn order(&self, s: &Subject, word: &str) -> Tried<Value> {
+        self.order_all(s, Value::map([("order", Value::text(word))])).await
+    }
+    /// Gives an order to the copy. The answer is its state.
+    async fn order_all(&self, s: &Subject, order: Value) -> Tried<Value> {
         let server = Server::of(s).map_err(Trouble::Before)?;
         let to = match &self.agent {
             Some(a) => *a,
@@ -217,7 +220,7 @@ impl Postgres {
             },
         };
         let key = self.keys(s).await?.0;
-        http::ask(to, &key, &Value::map([("order", Value::text(word))])).await.map_err(|t| match t {
+        http::ask(to, &key, &order).await.map_err(|t| match t {
             http::Trouble::Refused(e) => Trouble::Before(Fault::new("Refused", e)),
             http::Trouble::Unclear(e) => Trouble::Broke(e),
         })
@@ -233,6 +236,11 @@ impl Postgres {
         let work = tokio::time::timeout(Duration::from_secs(20), self.look(s));
         match work.await {
             Ok(Ok(Some(values))) => {
+                // The core compares whatever has the name of a field with what the plan promised for that field. Our plan
+                // promises `extensions.<name>`, so that one is meant.
+                let field =
+                    |k: &String| k != "extensions" && s.object.spec.get(k).is_some_and(|v| *v != Value::Null);
+                debug_assert!(!values.keys().any(field), "the name of a field: {:?}", values.keys());
                 Reading::Found { handle: database(&s.object), values: Value::Map(values) }
             }
             Ok(Ok(None)) => Reading::NotFound,
@@ -243,7 +251,7 @@ impl Postgres {
     async fn look(&self, s: &Subject) -> Tried<Option<Map>> {
         let o = &s.object;
         let name = database(o);
-        let mut ca = Value::Null;
+        let (mut ca, mut backup, mut copy) = (Value::Null, Value::Null, Value::Null);
         if production(o) {
             let state = self.order(s, "state").await?;
             let word = |k: &str| state.get(k).and_then(Value::as_text).unwrap_or_default().to_owned();
@@ -257,6 +265,8 @@ impl Postgres {
                 }
             }
             ca = self.keys(s).await?.1.into();
+            backup = state.get("backup").cloned().unwrap_or_default();
+            copy = state.get("copy").cloned().unwrap_or_default();
         }
         let admin = self.admin(s, &Self::lobby(s)).await?;
         let sql = "SELECT oid::text, shobj_description(oid, 'pg_database'),
@@ -264,7 +274,9 @@ impl Postgres {
                    FROM pg_database WHERE datname = $1";
         let Some(row) = admin.client.query_opt(sql, &[&name]).await? else { return Ok(None) };
         let (oid, comment, system): (String, Option<String>, String) = (row.get(0), row.get(1), row.get(2));
-        let ours = marked(comment.as_deref().unwrap_or(""), &s.installation, &o.id).is_some();
+        let more = marked(comment.as_deref().unwrap_or(""), &s.installation, &o.id);
+        let ours = more.is_some();
+        let copying = more.and_then(|m| m.strip_prefix("copying ")).and_then(|n| n.parse::<i64>().ok());
 
         let names: Vec<String> =
             ACCESS.iter().flat_map(|a| [group(o, a), login(o, a, 1), login(o, a, 2)]).collect();
@@ -292,13 +304,21 @@ impl Postgres {
             roles.insert(role, Value::Map(m));
         }
         let inside = self.admin(s, &name).await?;
+        let sql = "SELECT 1 FROM pg_event_trigger WHERE evtname = $1";
+        let closed = inside.client.query_opt(sql, &[&MOVED]).await?.is_some();
         let sql = "SELECT extname::text FROM pg_extension WHERE extname <> 'plpgsql'";
         let extensions = inside.client.query(sql, &[]).await?;
         let extensions = extensions.iter().map(|r| (r.get::<_, String>(0), Value::Bool(true))).collect();
         Ok(Some(Map::from([
             ("ours".into(), Value::Bool(ours)),
+            // With an addition it was only half made when it was captured.
+            ("captured".into(), Value::Bool(captured(comment.as_deref().unwrap_or(""), s) == Some(""))),
             ("server".into(), Value::text(system)),
             ("ca".into(), ca),
+            ("backups".into(), backup),
+            ("copy".into(), copy),
+            ("copying".into(), copying.map_or(Value::Null, Value::Int)),
+            ("closed".into(), closed.into()),
             ("roles".into(), Value::Map(roles)),
             ("grants".into(), grants.map_or(Value::Null, Value::Int)),
             ("extensions".into(), Value::Map(extensions)),
@@ -312,12 +332,74 @@ impl Postgres {
         let work = async {
             match step {
                 "create-database" => {
-                    if production(&s.object)
-                        && let Some(why) = self.make_server(s).await?
-                    {
+                    let from = p.call.request.get("from").filter(|f| **f != Value::Null);
+                    if production(&s.object) {
+                        if let Some(why) = self.make_server(s, from, false).await? {
+                            return Ok(Some(why));
+                        }
+                        if let Some(from) = from {
+                            self.rename(s, from, &name).await?;
+                        }
+                    }
+                    self.create(s, &name, p.call.request.get("copying").and_then(Value::as_int)).await
+                }
+                // The same object once more, from its own backups. It never makes an empty database.
+                "restore-database" => {
+                    let from = p.call.request.get("from").filter(|f| **f != Value::Null);
+                    let none = || Trouble::No(Fault::new("BadSource", "the order does not say from where"));
+                    if let Some(why) = self.make_server(s, Some(from.ok_or_else(none)?), true).await? {
                         return Ok(Some(why));
                     }
-                    self.create(s, &name).await
+                    if self.admin(s, "postgres").await?.comment(&name).await?.is_some() {
+                        return Ok(None);
+                    }
+                    let text = format!(
+                        "the server runs, and only the database {name} in it is gone, so somebody has dropped it. Nothing \
+                         is restored over a server that runs"
+                    );
+                    let fix = format!("make a new object with `from: {}@<moment>`", s.object.label());
+                    Err(Trouble::No(Fault::new("OnlyDropped", text).fix(fix)))
+                }
+                "copy" => {
+                    let of = |k: &str| (k.to_owned(), p.call.request.get(k).cloned().unwrap_or_default());
+                    let order = [("order".into(), "copy".into()), ("database".into(), name.clone().into())];
+                    let order = Map::from_iter(order.into_iter().chain([of("number"), of("real")]));
+                    self.order_all(s, Value::Map(order)).await.map(|_| ())
+                }
+                "renew" => {
+                    let n = p.call.request.get("number").and_then(Value::as_int).unwrap_or_default();
+                    self.renew(s, &name, n, p.call.loss != Loss::Nothing).await
+                }
+                "finish-copy" => {
+                    let n = p.call.request.get("number").and_then(Value::as_int).unwrap_or_default();
+                    let admin = self.admin(s, "postgres").await?;
+                    self.alone(&admin, s).await?;
+                    let is = admin.comment(&name).await?.unwrap_or_default();
+                    match marked(&is, &s.installation, &s.object.id) {
+                        Some("") => Ok(()),
+                        Some(m) if m == format!("copying {n}") => {
+                            let comment = mark(&s.installation, &s.object.id, "");
+                            admin.run("COMMENT ON DATABASE %I IS %L", &[&name, &comment]).await
+                        }
+                        _ => Err(Trouble::No(Fault::new(
+                            "OtherCopy",
+                            "this is not the copy that was compared",
+                        ))),
+                    }
+                }
+                "close" => {
+                    let to = p.call.request.get("to").and_then(Value::as_text).unwrap_or_default();
+                    match self.close(s, &name, to).await? {
+                        0 => Ok(()),
+                        n => return Ok(Some(format!("{n} sessions are still ending"))),
+                    }
+                }
+                "open" => {
+                    let inside = self.admin(s, &name).await?;
+                    inside.run("BEGIN", &[]).await?;
+                    inside.run("DROP EVENT TRIGGER IF EXISTS %I", &[MOVED]).await?;
+                    inside.run("DROP SCHEMA IF EXISTS %I CASCADE", &[MOVED]).await?;
+                    inside.run("COMMIT", &[]).await
                 }
                 "mark" => {
                     let admin = self.admin(s, &Self::lobby(s)).await?;
@@ -350,24 +432,142 @@ impl Postgres {
         }
     }
 
-    /// Production: an empty copy gets the order to make a new database. This is the only place that gives it,
+    /// Production: an empty copy gets the order to make a new database, or to restore one. This is the only place that gives it,
     /// and the core comes here only for a new object or after a person has agreed to an empty one.
-    /// Says what it waits for, or `None` when the server runs.
-    async fn make_server(&self, s: &Subject) -> Tried<Option<String>> {
+    /// Says what it waits for, or `None` when the server runs. `aloud`: a try that failed ends this call, so that
+    /// `next` can ask a person after some time.
+    async fn make_server(&self, s: &Subject, from: Option<&Value>, aloud: bool) -> Tried<Option<String>> {
         let state = self.order(s, "state").await?;
         let word = |k: &str| state.get(k).and_then(Value::as_text).unwrap_or_default().to_owned();
+        // It is tried again and again, and a person has to see why.
+        let tells = |what: &str| match word("failed").as_str() {
+            "" => Some(what.to_owned()),
+            why => Some(format!("{what}. The last try failed: {why}")),
+        };
         match word("phase").as_str() {
             "running" => Ok(None),
             "empty" => {
-                self.order(s, "make").await?;
-                Ok(Some("the copy makes a new database".into()))
+                let Some(from) = from else {
+                    self.order(s, "make").await?;
+                    return Ok(tells("the copy makes a new database"));
+                };
+                let of = |k: &str| (k.to_owned(), from.get(k).cloned().unwrap_or_default());
+                let order = Map::from([("order".into(), "restore".into()), of("system"), of("at")]);
+                self.order_all(s, Value::Map(order)).await?;
+                match word("failed") {
+                    why if aloud && !why.is_empty() => {
+                        let text = format!("the restore did not succeed and is tried again: {why}");
+                        Err(Trouble::Before(Fault::new("RestoreFailed", text)))
+                    }
+                    _ => Ok(tells("the copy restores the backup")),
+                }
             }
-            p @ ("looking" | "making" | "starting") => Ok(Some(format!("the copy is {p}"))),
+            p @ ("looking" | "making" | "starting") => Ok(tells(&format!("the copy is {p}"))),
             p => {
                 let f = Fault::new("ServerNotReady", format!("the copy is {p}: {}", word("text")));
                 Err(Trouble::Before(f))
             }
         }
+    }
+
+    /// Drops an unfinished copy and begins an empty one. The mark that says "unfinished" is in the catalogue of the server
+    /// and is there before the database has its name, but an older engine gives such a database to programs all the
+    /// same. So what counts is whether a login was ever given a password. `signed`: a person has given it up.
+    async fn renew(&self, s: &Subject, name: &str, number: i64, signed: bool) -> Tried<()> {
+        let admin = self.admin(s, "postgres").await?;
+        self.alone(&admin, s).await?;
+        let is = admin.comment(name).await?;
+        let is = is.as_deref().map(|c| marked(c, &s.installation, &s.object.id));
+        match is {
+            Some(Some(m)) if m == format!("copying {number}") => return Ok(()),
+            Some(Some(m)) if m.starts_with("copying ") => {
+                let logins: Vec<String> =
+                    ACCESS.iter().flat_map(|a| [login(&s.object, a, 1), login(&s.object, a, 2)]).collect();
+                // The administrator of the server is no program, and nobody but the engine has that login.
+                let sql = "SELECT rolname::text FROM pg_authid WHERE NOT rolsuper AND
+                           (rolcanlogin OR rolname = ANY($1) AND rolpassword IS NOT NULL) ORDER BY 1";
+                let had = admin.client.query(sql, &[&logins]).await?;
+                let had: Vec<String> = had.iter().map(|r| r.get(0)).collect();
+                if !had.is_empty() && !signed {
+                    let text = format!(
+                        "programs have had logins for the database {name} ({}), so it is no copy that nobody knows. It stays",
+                        had.join(", ")
+                    );
+                    return Err(Trouble::No(Fault::new("InUse", text)));
+                }
+                for role in logins.iter().filter(|r| had.contains(r)) {
+                    admin.run("ALTER ROLE %I NOLOGIN PASSWORD NULL", &[role]).await?;
+                    let comment = mark(&s.installation, &s.object.id, "");
+                    admin.run("COMMENT ON ROLE %I IS %L", &[role, &comment]).await?;
+                }
+                admin.run("DROP DATABASE %I WITH (FORCE)", &[name]).await?;
+            }
+            // Died between the two.
+            None => {}
+            _ => return Err(Trouble::No(Fault::new("InUse", format!("the database {name} is no copy")))),
+        }
+        drop(admin);
+        self.create(s, name, Some(number)).await
+    }
+    /// Programs get a clear word at their next login, and the sessions that are open end now. Logins that only
+    /// read may stay. Gives the number of sessions that are still there.
+    async fn close(&self, s: &Subject, name: &str, to: &str) -> Tried<i64> {
+        let o = &s.object;
+        let all = ["app", "owner"].map(|a| [login(o, a, 1), login(o, a, 2)]).concat();
+        let inside = self.admin(s, name).await?;
+        self.alone(&inside, s).await?;
+        inside.run("BEGIN", &[]).await?;
+        inside.run("CREATE SCHEMA IF NOT EXISTS %I", &[MOVED]).await?;
+        let sql = "CREATE OR REPLACE FUNCTION %I.refuse() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+                   IF session_user IN (%L, %L, %L, %L) THEN RAISE EXCEPTION USING MESSAGE = %L; END IF; END $f$";
+        let words = format!("moved to {to}");
+        inside.run(sql, &[MOVED, &all[0], &all[1], &all[2], &all[3], &words]).await?;
+        inside.run("DROP EVENT TRIGGER IF EXISTS %I", &[MOVED]).await?;
+        inside.run("CREATE EVENT TRIGGER %I ON login EXECUTE FUNCTION %I.refuse()", &[MOVED, MOVED]).await?;
+        inside.run("ALTER EVENT TRIGGER %I ENABLE ALWAYS", &[MOVED]).await?;
+        inside.run("COMMIT", &[]).await?;
+        let sql = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                   WHERE datname = current_database() AND usename::text = ANY($1)";
+        inside.client.query(sql, &[&all]).await?;
+        let sql = "SELECT count(*) FROM pg_stat_activity
+                   WHERE datname = current_database() AND usename::text = ANY($1)";
+        Ok(inside.client.query_one(sql, &[&all]).await?.get(0))
+    }
+    /// The restored database still has the names and marks of the other one. All of them change at once, so a
+    /// second try finds either everything as it was, or nothing left to do.
+    async fn rename(&self, s: &Subject, from: &Value, name: &str) -> Tried<()> {
+        let text = |k: &str| from.get(k).and_then(Value::as_text).unwrap_or_default().to_owned();
+        let (old, id) = (text("name"), text("id"));
+        let id =
+            Id::parse(&id).ok_or_else(|| Trouble::No(Fault::new("BadSource", "the source has no ID")))?;
+        let admin = self.admin(s, "postgres").await?;
+        self.alone(&admin, s).await?;
+        let is = |c: Option<String>, id: &Id| marked(&c.unwrap_or_default(), &s.installation, id).is_some();
+        if is(admin.comment(name).await?, &s.object.id) {
+            return Ok(());
+        }
+        if !is(admin.comment(&old).await?, &id) {
+            // Never an empty one instead.
+            let text = format!("the restored state holds no database {old} of that object");
+            return Err(Trouble::No(Fault::new("NotInBackup", text).fix("choose a later moment")));
+        }
+        let ours = mark(&s.installation, &s.object.id, "");
+        let mut roles = vec![];
+        for a in ACCESS {
+            roles.push((format!("{old}_{a}"), group(&s.object, a)));
+            roles.extend(["a", "b"].map(|x| (format!("{old}_{a}_{x}"), format!("{name}_{a}_{x}"))));
+        }
+        admin.run("BEGIN", &[]).await?;
+        for (was, new) in roles {
+            // Not all of them are there, if the moment lies in its first minute.
+            if is(admin.role_comment(&was).await?, &id) {
+                admin.run("ALTER ROLE %I RENAME TO %I", &[&was, &new]).await?;
+                admin.run("COMMENT ON ROLE %I IS %L", &[&new, &ours]).await?;
+            }
+        }
+        admin.run("ALTER DATABASE %I RENAME TO %I", &[&old, name]).await?;
+        admin.run("COMMENT ON DATABASE %I IS %L", &[name, &ours]).await?;
+        admin.run("COMMIT", &[]).await
     }
 
     /// Held until the connection ends, so a killed engine's last statement is over before ours.
@@ -376,7 +576,9 @@ impl Postgres {
     }
     /// Created under a name that contains our ID, then marked, then renamed. So at no moment is there
     /// an unmarked database under the final name. Who finds one there asks, because `next` sees it.
-    async fn create(&self, s: &Subject, name: &str) -> Tried<()> {
+    /// `copying`: the number of the copy that will fill it. As long as it stands in the mark, nobody else
+    /// has ever used this database.
+    async fn create(&self, s: &Subject, name: &str, copying: Option<i64>) -> Tried<()> {
         let o = &s.object;
         let admin = self.admin(s, &Self::lobby(s)).await?;
         if external(o) && o.spec.get("external.create").and_then(Value::as_bool) != Some(true) {
@@ -393,7 +595,8 @@ impl Postgres {
                        LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C'";
             admin.run(sql, &[&draft]).await?;
         }
-        let comment = mark(&s.installation, &o.id, "");
+        let more = copying.map(|n| format!("copying {n}")).unwrap_or_default();
+        let comment = mark(&s.installation, &o.id, &more);
         admin.run("COMMENT ON DATABASE %I IS %L", &[&draft, &comment]).await?;
         admin.run("ALTER DATABASE %I RENAME TO %I", &[&draft, name]).await
     }
@@ -410,6 +613,11 @@ impl Postgres {
             {
                 match admin.role_comment(role).await? {
                     Some(c) if marked(&c, &s.installation, &o.id).is_some() => continue,
+                    // Its name and its rights are already right. Its password is set as for a new one.
+                    Some(c) if captured(&c, s).is_some() => {
+                        admin.run("COMMENT ON ROLE %I IS %L", &[role, &ours]).await?;
+                        continue;
+                    }
                     Some(_) => {
                         let f = Fault::new("RoleTaken", format!("the role {role} exists and is not ours"));
                         return Err(Trouble::No(f.fix("rename the object, or remove that role")));
@@ -547,6 +755,20 @@ impl Postgres {
     pub async fn find(&self, p: &Perform) -> Result<Vec<Found>, Fault> {
         let s = &p.subject;
         let work = async {
+            if production(&s.object) {
+                // No server runs on two empty disks, and nothing can be on them. Without this answer a restore
+                // that failed once would never be tried again.
+                let state = self.order(s, "state").await?;
+                let word = |k: &str| state.get(k).and_then(Value::as_text).unwrap_or_default().to_owned();
+                match word("phase").as_str() {
+                    "running" => {}
+                    "empty" => return Ok(vec![]),
+                    p => {
+                        let text = format!("the copy is {p}: {}", word("text"));
+                        return Err(Trouble::Before(Fault::new("ServerNotReady", text)));
+                    }
+                }
+            }
             let admin = self.admin(s, &Self::lobby(s)).await?;
             let sql = "SELECT datname::text, shobj_description(oid, 'pg_database') FROM pg_database";
             let rows = admin.client.query(sql, &[]).await?;

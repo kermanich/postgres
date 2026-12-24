@@ -37,10 +37,11 @@ async fn run() -> Result<(), String> {
 
     let callers = callers(env("KERMANICH_CALLERS"))?;
     let mut engine = Postgres::new(run.join("courier.sock"), dial);
-    // Only for tests: opens the class production with this image. (planned: `images.json` of the release)
-    engine.image = env("KERMANICH_POSTGRES_TEST_IMAGE");
+    // The image of the class production. A release is built with its name. The setting is only for tests.
+    let built = option_env!("KERMANICH_POSTGRES").filter(|i| !i.is_empty()).map(str::to_owned);
+    engine.image = env("KERMANICH_POSTGRES_TEST_IMAGE").or(built);
     if engine.image.as_ref().is_some_and(|i| !i.contains("@sha256:")) {
-        return Err("KERMANICH_POSTGRES_TEST_IMAGE does not name an image by its digest".into());
+        return Err("the image of the class production is not named by its digest".into());
     }
     let engine = Arc::new(engine);
     eprintln!("kermanich-engine-postgres: listening on {}", socket.display());

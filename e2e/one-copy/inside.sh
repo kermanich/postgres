@@ -4,6 +4,9 @@ set -euo pipefail
 systemd-detect-virt -q --vm || { echo "this is no VM"; exit 1; }
 [[ $(hostname) == *kerm-pgcut-* ]] || { echo "this VM was not made by run.sh"; exit 1; }
 [ "$(systemctl --version | awk 'NR==1{print $2}')" -ge 257 ] || { echo "systemd 257 is needed for PrivatePIDs"; exit 1; }
+# systemd looks the user up here and not in the image.
+getent group 999 > /dev/null || groupadd -g 999 postgres
+getent passwd 999 > /dev/null || useradd -M -u 999 -g 999 -d /nonexistent -s /usr/sbin/nologin postgres
 mkdir -p /srv/pg/secret /pgroot/{data,wal,careless} /pgroot/secrets/server /pgroot/run/kermanich-postgres
 for d in data wal; do install -d -o 999 -g 999 -m 700 /srv/pg/$d; done
 for k in password agent; do head -c 32 /dev/urandom | base64 | tr -d '\n=+/' > /srv/pg/secret/$k; echo 0000 >> /srv/pg/secret/$k; done

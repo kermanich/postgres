@@ -52,7 +52,8 @@ fn told(p: &Path, e: io::Error) -> io::Error {
 fn sync(dir: &Path) -> io::Result<()> {
     File::open(dir).and_then(|d| d.sync_all()).map_err(|e| told(dir, e))
 }
-/// Written, flushed, and only then under its name.
+/// Written, flushed, and only then under its name. The other name is fixed, so nothing piles up after power cuts.
+/// Two writers cannot meet: only `make_new` comes here, once, and only with the lock on both disks.
 pub fn write(path: &Path, content: &[u8]) -> io::Result<()> {
     let new = path.with_extension("new");
     let mut f = File::create(&new).map_err(|e| told(&new, e))?;
