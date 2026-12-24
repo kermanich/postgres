@@ -287,6 +287,13 @@ sleep 60; check "and a minute later no new disk was made without an answer" none
 for v in data wal; do check "the disk for $v asks" until_ok 400 replies "Volume/orders-pg-$v-0" DataMissing create-empty; done
 check "then the database asks, and is answered with from-backup" until_ok 400 replies Postgres/orders Missing from-backup
 check "it is ready again" until_ok 600 has "orders in /shop: ready" get orders
+# `rotate` and then `from-backup` within an hour: the brake for many deletes asks for each of the three old passwords.
+# The database is ready all the same, and says what waits. A person signs.
+old() { on you "kermanich why Postgres/orders" | grep -oE 'kermanich approve op-[a-z0-9]+' | sort -u | wc -l; }
+check "three old passwords wait for a signature, and it says so" until_ok 120 eval '[ "$(old)" = 3 ]'
+check "it is ready with them" has "orders in /shop: ready" get orders
+parts | while read -r o; do on m1 "kermanich approve $o --yes --key /root/approver" > /dev/null; done
+check "they go with the signatures" until_ok 120 eval '! on you "kermanich get" | grep -E "Secret/orders-(app|owner|reader)-2 "'
 check "with all rows, also the last one" has '^7 8 $' sql orders "SELECT string_agg(n::text, ' ' ORDER BY n) || ' ' FROM t"
 check "it is new data for jobs, and there are new passwords" has "dataGeneration: 2" get orders
 check "its backups are good again, in a new folder" until_ok 600 backed_up
@@ -352,12 +359,39 @@ check "a person signs" signs "Postgres/orders-back in /shop"
 check "the new database is there" until_ok 600 has "orders-back in /shop: ready" get orders-back
 check "with all rows, also the last one" has '^7 8 9 10 $' sql orders-back "SELECT string_agg(n::text, ' ' ORDER BY n) || ' ' FROM t"
 check "the old folder is as it was: each file, its time and its content" [ "$BEFORE" = "$(folder)" ]
+# This comes within an hour of the deletion, so the brake for many deletes asks for the access to the old backups too, which
+# this one no longer needs. Nobody has signed that yet, and a program of a user gets its login all the same.
+SOURCE="Secret/orders-back-pg-source-"
+check "the access to the old backups waits for a signature" until_ok 100 waits "$SOURCE"
+into you "cat > $F/asks.yaml" <<Y
+kind: Job
+name: asks
+spec:
+  pod:
+    containers:
+      main:
+        image: $IMAGE
+        command: [sh, -c]
+        args: ['PGPASSWORD="\$DB_PASSWORD" psql "\$DB_URI" -XAtc "SELECT current_user || chr(32) || current_database()"']
+        user: 999
+        resources: {cpu: 50m, memory: 64Mi}
+  uses:
+    - {ref: Postgres/orders-back, as: DB}
+Y
+check "a program that uses the new database" on you "kermanich apply $F"
+logs_in() { on you "kermanich run Job/asks > /dev/null; sleep 8; kermanich logs Job/asks" 2>&1 | tail -3; }
+check "it logs in before anybody signs" until_ok 200 has "^orders-back_app_a orders-back$" logs_in
+check "the question is still there" waits "$SOURCE"
+check "the database is ready and names it" eval 'has "orders-back in /shop: ready" get orders-back && has "kermanich approve op-" on you "kermanich why Postgres/orders-back"'
+check "a person signs that as well" signs "$SOURCE"
 check "the way to the old key is gone again" until_ok 200 eval '! on you "kermanich get" | grep -q orders-back-pg-source'
 check "the key of one folder goes, and the question says that another one stays" until_ok 200 has "other keys of it stay" signs "Secret/orders-pg-backup-"
 sleep 30
 check "the last one, and the question says what that means" until_ok 200 has "nobody can ever bring this database back" signs "Secret/orders-pg-backup-"
 check "status counts none any more" until_ok 200 eval '! on you "kermanich status" | grep -q "can still be brought back"'
 check "the plan finds nothing any more" has "there is no such database here" on you "sed 's/orders-back/orders-late/' $F/back.yaml > $F/late.yaml; kermanich plan $F"
+# As the guide says, `from` may stay in the file of the one that was restored. The line in `access` has done its work too.
+check "without that file the plan is accepted, with \`from\` still in the file" on you "rm $F/late.yaml; sed -i '/StatefulService.orders-back-pg/d' $F/backup.yaml; grep -q 'from: Postgres/$OLD' $F/back.yaml && ! grep -q orders-back-pg $F/backup.yaml && kermanich plan $F && kermanich apply $F"
 check "and the new database goes on" has '^10$' sql orders-back "SELECT max(n) FROM t"
 echo; say "passed: $passed, failed: $failed"
 [ $failed = 0 ]

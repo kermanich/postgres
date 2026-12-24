@@ -171,11 +171,10 @@ pub fn next(s: &Subject, image: Option<&str>) -> Next {
     if let Err(why) = folders(&s.object.engine_state) {
         let f = Fault::new("NotUnderstood", format!("{why}. Nothing is changed"));
         return Next {
-            step: Step::Failed(f.fix("a newer release may have written it: go back to that one")),
             engine_state: s.object.engine_state.clone(),
             status: s.object.status.clone(),
             connection: if m.finished > 0 { connect(s, &m, m.finished) } else { None },
-            drift: vec![],
+            ..Next::new(Step::Failed(f.fix("a newer release may have written it: go back to that one")))
         };
     }
     found_again(s, &mut m.backups);
@@ -236,7 +235,7 @@ pub fn next(s: &Subject, image: Option<&str>) -> Next {
         all.insert("backup".into(), backup_status(s, &mut m));
         all.insert("backupTest".into(), backup_tested(s, &mut m));
     }
-    Next { step, engine_state: m.value(&s.object), status, connection, drift: vec![] }
+    Next { engine_state: m.value(&s.object), status, connection, ..Next::new(step) }
 }
 /// An engine of an earlier release writes down no folders. Their keys are still there, and the names of those say the
 /// numbers. Without this the next backups would go to the first folder again, with another key.
@@ -616,8 +615,9 @@ fn have(s: &Subject, want: &[Child]) -> bool {
     same && s.children.iter().filter(|c| c.state == State::Wanted).count() == want.len()
 }
 fn not_ready(s: &Subject) -> Option<Step> {
-    // The test of the backup never holds up the database.
-    let c = s.children.iter().find(|c| !c.is_ready() && c.kind != "Job")?;
+    // The test of the backup never holds up the database. Nor does what it no longer needs, such as old passwords that
+    // wait for a signature: the core shows that question by itself.
+    let c = s.children.iter().find(|c| c.state == State::Wanted && !c.is_ready() && c.kind != "Job")?;
     let why = c.condition("Ready").filter(|r| r.answer != Answer::Yes).map_or("", |r| &r.text);
     Some(wait(2, format!("{} is not ready. {why}", c.label()).trim_end().to_owned()))
 }
@@ -1087,6 +1087,21 @@ mod tests {
         let why = "the copy is unclear: the disk for its log is empty";
         let s = subject(Some(Reading::CannotTell { why: why.into() }), Answer::No);
         assert!(matches!(next(&s, Some(IMAGE)).step, Step::Wait { why: w, .. } if w == why));
+    }
+    /// After two rotations within an hour the old passwords can wait for a signature. The database works all the time.
+    #[test]
+    fn old_passwords_that_wait_do_not_hold_it_up() {
+        let mut s = subject(found("1"), Answer::Yes);
+        let mut old = with_ready(object("Secret", "orders-app-0", Value::Null), Answer::No);
+        old.state = State::Retiring;
+        s.children.insert(0, old);
+        let step = turn(&mut s).step;
+        assert!(matches!(&step, Step::Call(c) if c.step == "create-roles"), "{step:?}");
+        // One that is wanted still does.
+        let new = s.children.iter_mut().find(|c| c.name == "orders-app-1").unwrap();
+        *new = with_ready(new.clone(), Answer::No);
+        let step = turn(&mut s).step;
+        assert!(matches!(&step, Step::Wait { why, .. } if why.contains("orders-app-1")), "{step:?}");
     }
     /// Empty disks where a database was: a person decides, and only then a new one is made.
     #[test]

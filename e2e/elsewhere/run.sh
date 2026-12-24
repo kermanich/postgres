@@ -4,12 +4,13 @@
 #   CLASS=dev|production   the class of the database. A production one needs `image` in the second folder.
 #   OLD=1                  for the versions up to 2026-12-23: there the deletion hangs, and this shows what a person sees
 #                          and tries two ways out: another machine leads, and another database in the namespace.
-#   SECOND=1               the second part instead of the first: one database, on another machine. It needs machines of its
+#   SECOND=1               the second part instead of the first: one database, on another machine, and for `dev` also new
+#                          passwords twice within an hour, and an extension while nobody signs. It needs machines of its
 #                          own, because the old disk is kept for 7 days and the next server would go to it.
 #   KEEP=1                 leaves the VMs. Only kerm-pgcut-* are touched, and nothing comes from a registry of images.
 set -uo pipefail
 OUT=$(cd "${1:?folder with the programs}" && pwd) IMG=$(cd "${2:?folder with the images}" && pwd) CLASS=${CLASS:-dev} passed=0 failed=0
-VMS="kerm-pgcut-m1 kerm-pgcut-m2 kerm-pgcut-m3" T=$(mktemp -d)
+MORE= VMS="kerm-pgcut-m1 kerm-pgcut-m2 kerm-pgcut-m3" T=$(mktemp -d)
 say() { echo "$(date +%T) $*"; }
 on() { local m=$1; shift; limactl shell --workdir / "kerm-pgcut-$m" -- sudo bash -c "$*" < /dev/null; }
 into() { limactl shell --workdir / "kerm-pgcut-$1" -- sudo bash -c "$2"; }
@@ -60,7 +61,8 @@ on m1 "ssh-keygen -q -t ed25519 -N '' -f /root/approver; kermanich approver add 
 on m1 "mkdir -p /root/shop/targets/home; printf 'target: %s\ninstallation: home\nnamespace: /shop\n' \$(kermanich id) > /root/shop/targets/home/target.yaml"
 # files <name of a database>...: these are in the files now, and nothing else.
 files() {
-    { echo '{kind: Config, name: stays, spec: {values: {A: b}}}'; for n in "$@"; do printf -- '---\n{kind: Postgres, name: %s, spec: {class: %s}}\n' $n "$CLASS"; done; } |
+    # MORE: more fields for each of them.
+    { echo '{kind: Config, name: stays, spec: {values: {A: b}}}'; for n in "$@"; do printf -- '---\n{kind: Postgres, name: %s, spec: {class: %s%s}}\n' $n "$CLASS" "${MORE:-}"; done; } |
         into m1 "cat > /root/shop/targets/home/all.yaml; cd /root/shop && kermanich apply targets/home" 2>&1 | tail -6
 }
 ready() { has "$1 in /shop: ready" on m1 "kermanich get Postgres/$1"; }
@@ -101,6 +103,24 @@ else
 say "== one database on m3, with $(leads) as the leader"
 [ "$(leads)" != m3 ] || led_by m1; L=$(leads)
 made m3 notes; check "$L leads and not m3" is "$L" leads
+if [ -z "${OLD:-}" ] && [ "$CLASS" = dev ]; then
+    say "== new passwords twice within the hour, and then an extension, while nobody signs"
+    # rotated <generation>
+    rotated() { on m1 "kermanich operate Postgres/notes rotate" && until_ok 200 eval "on m1 'kermanich get Postgres/notes' > $T/now; grep -q 'passwords: $1' $T/now && grep -q 'rotating: false' $T/now"; }
+    waiting() { local n; n=$(ops | wc -l); echo "$n wait"; [ "$n" -ge "$1" ]; }
+    extended() { [ "$(on m1 "kermanich exec Service/pg18 -- psql -U postgres -XAtq -d notes -c \"SELECT extname FROM pg_extension WHERE extname = 'pg_trgm'\"")" = pg_trgm ]; }
+    check "new passwords" rotated 2; check "and once more" rotated 3 || see kermanich why Postgres/notes
+    check "old passwords wait for a signature" until_ok 60 waiting 3
+    check "the database is ready all the same" ready notes
+    check "and says what waits" has "kermanich approve op-" on m1 "kermanich why Postgres/notes"
+    check "it has no extension yet" eval '! extended'
+    MORE=', extensions: [pg_trgm]'; files notes
+    check "the extension comes" until_ok 120 extended || see kermanich why Postgres/notes
+    check "nobody has signed until now" waiting 3
+    check "no plan is called wrong" eval '! on m1 "kermanich status; kermanich get Postgres/notes" | grep "the plan promised"'
+    settled() { sign; ! waiting 1; }
+    check "with the signatures the old ones go" until_ok 200 settled
+fi
 files; sleep 5
 if [ -z "${OLD:-}" ]; then check "it goes by itself" goes notes 180 || see kermanich status
 else

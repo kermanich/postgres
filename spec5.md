@@ -497,9 +497,14 @@ Taken on 2026-12-22 by the coordinator of the work:
 
 Open, for the owner: a complete image in our registry hands out Debian with its GPL programs. What does that ask of us (source, notices), and may the image be published at `ghcr.io/kermanich/postgres`? Steps 1 to 4 can be built and tested without it.
 
-### A small repair to come: "not ready" for a database that runs
+### Ready, with something left to clean up
 
-(planned) If only old passwords wait for a signature, as after a second `rotate` within an hour, `kermanich get` calls the database "not ready", and names the `Secret` that waits. The database runs and takes logins with the new passwords. It should stay "ready" and say what waits.
+Old passwords can wait for a signature, as after two rotations within an hour. The answer `from-backup` counts as a rotation. The database is `ready` all the same: it takes connections, sends its log and has its new passwords. `kermanich why` names each old password that waits and the command that signs it, and `kermanich status` shows the questions as before. The brake itself is the same.
+
+- **The engine** waits only for the parts that it still wants. Until 2026-12-23 it also waited for those on their way out, so a database that worked said "not ready" until somebody signed.
+- **The core** adds to `why` of an object that is ready the parts of it that are on their way out and wait for a person. This holds for every kind.
+
+Unit tests show both. The run on several machines with it is still to come.
 
 ### Open, for the owner: one signature for a database with all its parts
 
@@ -541,6 +546,8 @@ Read for ideas; no code was taken.
 | etcd 3.6.18 `b75920ea`, Apache-2.0 | `server/etcdserver/server.go` (`MoveLeader`), `server/etcdserver/api/v3rpc/maintenance.go`; issue 22714, pull request 22850 | all of it, as a program; only the leader itself accepts the order to hand over | – |
 | CloudNativePG 1.31.0 `a2a22c88`, Apache-2.0 | `docs/src/recovery.md` | a restore is a new cluster, also from the store of one that is gone, and refuses to write its log into a place that has some | there a person has to have kept the place and the secrets; here the core writes them down when the database goes |
 | CloudNativePG 1.31.0 `a2a22c88`, Apache-2.0 | `docs/src/failover.md`, `instance_manager.md`, `wal_archiving.md` | wait until all receivers have ended before promotion; refuse an archive that has history | no Kubernetes API; the copies decide |
+| CloudNativePG `e316505c`, Apache-2.0 | `pkg/resources/status/transactions.go` (`SetClusterReadyCondition`), `api/v1/cluster_types.go` (`DanglingPVC`) | `Ready` is one condition, and disks that nobody uses are listed beside it in the status | there `Ready` is the phase "healthy" of the whole cluster; here it means the parts that are still wanted, and what waits stands in `why` with the command that ends it |
+| Kubernetes `e44457dc`, Apache-2.0 | `pkg/controller/deployment/sync.go` (`calculateStatus`), `util/deployment_util.go` (`DeploymentComplete`) | "available" counts what serves; that old copies are gone is another question ("complete") | one condition and `why`, not two conditions |
 | Zalando operator 2.0.3 `6e13f570`, MIT | `docs/administrator.md` | hand over before a machine is emptied | through `questions` |
 | Stolon 0.17.0 `bcea7a75`, Apache-2.0 | `doc/syncrepl.md` | after a restart, commits that waited become visible: only our own connections until a majority has them | the address leads there only after a first write on the new timeline is confirmed |
 | pg_auto_failover 2.2 `12335c68`, PostgreSQL licence | `docs/fault-tolerance.rst` | its list of failures | no monitor |
